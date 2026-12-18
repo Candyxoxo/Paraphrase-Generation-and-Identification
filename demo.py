@@ -50,8 +50,9 @@ import logging                                             # noqa: E402
 for _name in ("huggingface_hub", "transformers", "torch.distributed.elastic.multiprocessing.redirects"):
     logging.getLogger(_name).setLevel(logging.ERROR)
 
-# first run: environment
-# demo.py first checks that the Python it was started with can load everything it needs. If it cannot (packages missing, or versions that clash, which is common in a long-used environment), it creates its own private
+# --------------------------------------------------------------------------------------------- first run: environment
+# demo.py first checks that the Python it was started with can load everything it needs. If it cannot (packages
+# missing, or versions that clash, which is common in a long-used environment), it creates its own private
 # environment once, installs requirements.txt there, and reruns itself in it. The user's own environment is not changed.
 PRIVATE_ENV = Path(os.environ.get("CS6120_DEMO_ENV", Path.home() / ".cs6120_paraphrase_demo"))
 HEALTH_CHECK = ("import os; os.environ['USE_TF'] = '0'; "
@@ -149,6 +150,7 @@ DEBERTA_TOKENIZER = "microsoft/deberta-v3-base"            # if a repo tokenizer
 QWEN_HF, QWEN_REVISION = "Qwen/Qwen2.5-7B-Instruct", "a09a35458c702b33eeacc393d103063234e8bc28"
 QWEN_OLLAMA = "qwen2.5:7b-instruct-q4_K_M"
 GEN_CFG = dict(temperature=0.7, top_p=0.9, top_k=40, max_new_tokens=128)   # as in the project
+SRC_TEMP = 1.0       # Task C: new source sentences, as in the project
 SEED = 42
 
 # --------------------------------------------------------------------------------------------- prompts (from the project)
@@ -158,6 +160,8 @@ JUDGE_SYSTEM = (
     "relations are preserved; otherwise 'not_paraphrase'. "
     'Respond only with valid JSON: {"label": "paraphrase"} or {"label": "not_paraphrase"}.'
 )
+JUDGE_YES_NO = ("Do the following two sentences have the same meaning? "
+                "Answer with only Yes or No.\n\nSentence 1: {s1}\nSentence 2: {s2}")
 JUDGE_PREFILL = '{"label": "'
 JUDGE_SCHEMA = {"type": "object", "required": ["label"],
                 "properties": {"label": {"type": "string", "enum": ["paraphrase", "not_paraphrase"]}}}
@@ -360,9 +364,25 @@ def taskD_problems(src, gen, edit):
         missing = (len(negations(s)) - len(negations(g))) % 2 == 0
     else:
         missing = jaccard(s, g) < 0.85 or words(s) == words(g)
+        if sorted(words(s)) != sorted(words(g)):
+            out.append("word replaced, not swapped")
+        elif list_reorder(s, g):
+            out.append("list reordered, same meaning")
     if missing:
         out.append("requested edit not found")
     return out
+
+def list_reorder(a, b):
+    """Task D second pass: True if the only change is list items trading places."""
+    import difflib
+    src_words, new_words = a.split(), b.split()
+    changes = [(src_words[i1:i2], new_words[j1:j2])
+               for tag, i1, i2, j1, j2 in difflib.SequenceMatcher(None, src_words, new_words).get_opcodes()
+               if tag != "equal"]
+    only_moved = all(len(old) == 0 or len(new) == 0 for old, new in changes)
+    list_words = (",", "and", "or")
+    in_list = any((old or new)[0] in list_words or (old or new)[-1] in list_words for old, new in changes)
+    return only_moved and in_list
 
 
 # --------------------------------------------------------------------------------------------- TF-IDF + LR baseline
@@ -688,6 +708,8 @@ class LLM:
         base = self.tok(msgs("a", "b"), add_special_tokens=False).input_ids
         first = lambda cand: self.tok(msgs("a", "b") + cand, add_special_tokens=False).input_ids[len(base)]  # noqa: E731
         self.id_para, self.id_not = first("paraphrase"), first("not_paraphrase")
+        self.id_yes = self.tok.encode("Yes", add_special_tokens=False)[0]
+        self.id_no = self.tok.encode("No", add_special_tokens=False)[0]
         special = set(self.tok.all_special_ids)              # tokens with Chinese/Japanese/Korean text are blocked
         self.suppress = [i for i in range(len(self.tok)) if i not in special and CJK.search(self.tok.decode([i]))]
 
@@ -697,12 +719,14 @@ class LLM:
         self.ready = True
 
     # ---------------- public
-    def judge(self, pairs):
+    def judge(self, pairs, yes_no=False):
         """P(paraphrase) per pair (Hugging Face: from the next-token logits; Ollama: 1.0 or 0.0 from the label)."""
         if not self.backend:
             return [None] * len(pairs)
         try:
             self._ensure()
+            if yes_no:
+                return self._judge_yes_no(pairs)
             if self.backend == "hf":
                 import torch
                 out = []
@@ -723,9 +747,30 @@ class LLM:
             return out
         except Exception as e:
             self._fail(e)
-            return self.judge(pairs) if self.backend == "ollama" else [None] * len(pairs)
+            return self.judge(pairs, yes_no) if self.backend == "ollama" else [None] * len(pairs)
 
-    def chat(self, system, user, attempt=0):
+    def _judge_yes_no(self, pairs):
+        """As qwen_probs() in the Task C/D notebook: P(Yes) from the Yes and No scores of the first token."""
+        if self.backend == "hf":
+            import torch
+            out = []
+            with torch.no_grad():
+                for i in range(0, len(pairs), 16):
+                    texts = [self.tok.apply_chat_template(
+                        [{"role": "user", "content": JUDGE_YES_NO.format(s1=a, s2=b)}],
+                        tokenize=False, add_generation_prompt=True) for a, b in pairs[i:i + 16]]
+                    enc = self.tok(texts, return_tensors="pt", padding=True).to(self.device)
+                    last = self.model(input_ids=enc.input_ids, attention_mask=enc.attention_mask).logits[:, -1, :]
+                    out += torch.softmax(last[:, [self.id_yes, self.id_no]].float(), -1)[:, 0].cpu().tolist()
+            return out
+        out = []
+        for a, b in pairs:
+            text = self._ollama_chat([{"role": "user", "content": JUDGE_YES_NO.format(s1=a, s2=b)}],
+                                        {"temperature": 0.0, "seed": SEED, "num_ctx": 2048, "num_predict": 3})
+            out.append(1.0 if text.strip().lower().startswith("yes") else 0.0)
+        return out
+    
+    def chat(self, system, user, attempt=0,  temperature=None):
         """Generated text (sampling settings as in the project), or None if Qwen cannot run."""
         if not self.backend:
             return None
@@ -738,17 +783,18 @@ class LLM:
                                                       tokenize=False, add_generation_prompt=True)
                 enc = self.tok([prompt], return_tensors="pt").to(self.device)
                 torch.manual_seed(SEED + attempt)
+                cfg = dict(GEN_CFG, **({"temperature": temperature} if temperature is not None else {}))
                 with torch.no_grad():
                     out = self.model.generate(input_ids=enc.input_ids, attention_mask=enc.attention_mask, do_sample=True, pad_token_id=self.tok.pad_token_id or
-                                              self.tok.eos_token_id, suppress_tokens=self.suppress or None, **GEN_CFG)
+                                              self.tok.eos_token_id, suppress_tokens=self.suppress or None, **cfg)
                 return self.tok.decode(out[0, enc.input_ids.shape[1]:], skip_special_tokens=True).strip()
-            opts = {"temperature": GEN_CFG["temperature"], "top_p": GEN_CFG["top_p"], "top_k": GEN_CFG["top_k"],
+            opts = {"temperature": GEN_CFG["temperature"] if temperature is None else temperature, "top_p": GEN_CFG["top_p"], "top_k": GEN_CFG["top_k"],
                     "num_predict": GEN_CFG["max_new_tokens"], "seed": SEED + attempt}
             return self._ollama_chat([{"role": "system", "content": system}, {"role": "user", "content": user}],
                                      opts).strip()
         except Exception as e:
             self._fail(e)
-            return self.chat(system, user, attempt) if self.backend == "ollama" else None
+            return self.chat(system, user, attempt, temperature) if self.backend == "ollama" else None
 
     @property
     def prob(self):
@@ -893,11 +939,11 @@ def step_identification(args, base, enc, llm):
 
 
 # --------------------------------------------------------------------------------------------- STEP 2
-def judge_table(pairs, labels, enc, llm, success_if_para=True):
+def judge_table(pairs, labels, enc, llm, success_if_para=True, yes_no=False):
     """Judges (DeBERTa, debiased DeBERTa, Qwen) run now on each (s1, s2) pair; one row per judge and pair."""
     deb = enc.predict("deb_qqp", pairs)
     dbs = enc.predict("debias_qqp", pairs)
-    qw = llm.judge(pairs)
+    qw = llm.judge(pairs, yes_no=yes_no)
     rows = []
     for k, lab in enumerate(labels):
         for judge, p, prob in [("DeBERTa (QQP)", deb[k], True), ("DeBERTa debiased (QQP)", dbs[k], True),
@@ -984,7 +1030,7 @@ def step_generation(args, enc, llm):
     rng = np.random.default_rng(args.seed)
     style = list(C_STYLES)[int(rng.integers(len(C_STYLES)))]
     topic = C_TOPICS[int(rng.integers(len(C_TOPICS)))]
-    src = llm.chat(C_STYLES[style] + C_SUFFIX, f"Topic: {topic}")
+    src = llm.chat(C_STYLES[style] + C_SUFFIX, f"Topic: {topic}", temperature=SRC_TEMP)
     if src is None:
         return
     src = unwrap(src)
@@ -995,22 +1041,34 @@ def step_generation(args, enc, llm):
     print(wrap(" SOURCE (written by Qwen): ", src))
     print(wrap(" PARAPHRASE (Qwen):        ", gen))
     print(f"   word overlap {jaccard(src, gen):.2f} | BLEU {bleu(gen, src):.1f}")
-    judge_table([(src, gen)], [""], enc, llm)
+    judge_table([(src, gen)], [""], enc, llm, yes_no=True)
 
     # ---- 2.4 Task D: one small edit that changes the meaning
     section("2.4 Task D: Qwen makes one small edit that changes the meaning (gold = NOT paraphrase)")
     print(" the judges should say NOT; a judge that says PARA was fooled")
+    print(" (the correct answer NOT assumes the edit changed the meaning; our hand check confirmed this for"
+          "\n 88.3% of near-misses, but only 5 of 11 swaps)")
     for k, edit in enumerate(["number", "negation", "swap"]):
         ds = DATASETS[k]
         t = tests[ds]
         cand = t[t.sentence1.str.len().between(30, 200)]
         if edit == "number":
             cand = cand[cand.sentence1.str.contains(r"\d")]
-        r = cand.loc[np.random.default_rng(args.seed + 20 + k).choice(cand.index)]
-        src = str(r.sentence1)
-        g, problems, tries = near_miss(llm, src, edit, ds)
-        if g is None:
-            return
+            # try up to 3 source sentences: like the project, an edit the filter removes is dropped, and the next source is used
+        first = np.random.default_rng(args.seed + 20 + k).choice(cand.index)
+        order = [first] + [i for i in np.random.default_rng(args.seed + 30 + k).permutation(cand.index) if i != first]
+        for n_src, row in enumerate(order[:3], 1):
+            r = cand.loc[row]
+            src = str(r.sentence1)
+            g, problems, tries = near_miss(llm, src, edit, ds)
+            if g is None:
+                return
+            if not problems:
+                break
+            if n_src < 3:
+                print(f"\n   ({edit} on {NAME[ds]} test row {r.name} was removed by the filter: "
+                      f"{', '.join(problems)}; trying another source sentence)")
+                
         print(f"\n ── Task D | edit: {edit} | {NAME[ds]} test row {r.name}")
         print(wrap(" SOURCE:    ", src))
         print(wrap(" NEAR-MISS: ", g))
@@ -1019,7 +1077,21 @@ def step_generation(args, enc, llm):
         if problems:
             print("   (removed by the filter, so not judged)")
             continue
-        judge_table([(src, g)], [""], enc, llm, success_if_para=False)
+        judge_table([(src, g)], [""], enc, llm, success_if_para=False, yes_no=True)
+    # one more swap on a hand-written sentence, where swapping the two names clearly changes the meaning
+    src = "Alice sent the money to Bob after the meeting."
+    g, problems, tries = near_miss(llm, src, "swap", None)
+    if g is None:
+        return
+    print("\n ── Task D | edit: swap | hand-written sentence (two names, so a swap clearly changes the meaning)")
+    print(wrap(" SOURCE:    ", src))
+    print(wrap(" NEAR-MISS: ", g))
+    print(f"   word overlap {jaccard(src, g):.2f} | BLEU vs source {bleu(g, src):.1f} | tries {tries} | "
+          f"project filter: {'kept' if not problems else 'removed (' + ', '.join(problems) + ')'}")
+    if problems:
+        print("   (removed by the filter, so not judged)")
+    else:
+        judge_table([(src, g)], [""], enc, llm, success_if_para=False, yes_no=True)
 
 
 # --------------------------------------------------------------------------------------------- your own input
@@ -1067,7 +1139,7 @@ def custom_sentence(args, enc, llm):
         if problems:
             print("   (removed by the filter, so not judged)")
         else:
-            judge_table([(src, out)], [""], enc, llm, success_if_para=False)
+            judge_table([(src, out)], [""], enc, llm, success_if_para=False, yes_no=True)
 
 
 # --------------------------------------------------------------------------------------------- main
@@ -1097,7 +1169,7 @@ def main():
         sys.exit(f"demo.py could not import scikit-learn/scipy: {type(e).__name__}: {e}\n"
                  f"Python used: {sys.executable}\n"
                  f"Fix: {sys.executable} -m pip install --upgrade -r requirements.txt")
-    banner("CS6120 Paraphrase Identification and Generation | Team 100", first=True)
+    banner("CS6120 Paraphrase Identification and Generation | demo (fresh inference)", first=True)
     print(f" python {sys.version.split()[0]} | pandas {pd.__version__} | scikit-learn {sk}")
     guard_torchvision()
     base, enc, llm = Baseline(), Encoders(), LLM(args.llm)
