@@ -1,0 +1,14 @@
+# demo.py   (CPU is enough)       pip install -r requirements.txt
+numpy
+pandas>=2.0
+scipy
+scikit-learn>=1.3
+joblib
+sacrebleu            # BLEU / iBLEU in Step 2 (optional: saved values are shown without it)
+
+# Only for running the fine-tuned encoders live from Hugging Face (~2 GB download on first run).
+# Without these, demo.py falls back to the saved predictions automatically and says so.
+torch>=2.0
+transformers>=4.40
+sentencepiece        # DeBERTa-v3 tokenizer
+protobuf             # DeBERTa-v3 tokenizer
