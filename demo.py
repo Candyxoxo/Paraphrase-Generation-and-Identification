@@ -1,73 +1,215 @@
 """
 CS6120 Paraphrase Identification and Generation: project demo.
 
-Run from the repository root (the folder that contains this file):
+Every prediction and every generated sentence below is produced now, by running the models.
+The test pairs come from demo_data/ (a small sample of our test splits); our earlier predictions are only used
+for the line that reports how often the fresh run makes the same decision.
 
-    python demo.py                    # full demo: runs the fine-tuned encoders from Hugging Face (~1.9 GB download,
-                                      #   once). If torch/transformers or the download is unavailable, it falls back
-                                      #   to the saved predictions automatically and says so.
-    python demo.py --cached           # saved predictions only: no downloads, no torch, ~10 seconds
-    python demo.py --step identify    # Step 1 only (or --step generate)
-    python demo.py --n 5              # more examples per dataset / task
+Run from the repository root (the folder that contains this file), with any Python 3.9+. demo.py first checks that
+this Python can load everything it needs; if not, it creates a private environment (~/.cs6120_paraphrase_demo),
+installs requirements.txt there once, and reruns itself in it. Your own environment is not changed.
 
-Step 1  Identification: data splits, word-overlap baseline, BERT-base, DeBERTa-v3-base, debiased DeBERTa,
-        zero-shot Qwen2.5-7B. Fine-tuned encoders are loaded from Hugging Face and run live on CPU.
-Step 2  Generation (Tasks A-D) with Qwen2.5-7B, judged by DeBERTa, Qwen and Phi-4.
-        Qwen and Phi-4 outputs are read from the saved files (they need a large GPU);
-        add --live-qwen on a GPU machine to generate new paraphrases with Qwen now.
+    python demo.py                                  # sample of the test set, Step 1 + Step 2
+    python demo.py --n 8                            # more test pairs per dataset (default 4)
+    python demo.py --seed 7                         # a different random sample
+    python demo.py --step identify                  # Step 1 only (or --step generate)
+    python demo.py --s1 "First sentence." --s2 "Second sentence."   # identify your own pair
+    python demo.py --sentence "Your sentence."     # paraphrase and edit your own sentence
 
+Models
+  TF-IDF + LR       our trained models, from Hugging Face Shadow895/baseline-model
+  BERT-base,        our fine-tuned models, downloaded from Hugging Face on the first run (~4 GB in total),
+  DeBERTa-v3-base     then run on CPU or GPU
+  Qwen2.5-7B        GPU:    Hugging Face Qwen/Qwen2.5-7B-Instruct, bf16 (the model used in the project)
+                    no GPU: Ollama, qwen2.5:7b-instruct-q4_K_M (the 4-bit model used in the project), if Ollama
+                            is installed (https://ollama.com; the model, ~4.7 GB, is pulled automatically);
+                            otherwise Hugging Face on the CPU (slow, needs about 20 GB of RAM)
+                    choose with --llm auto | hf | ollama | none
 Labels: 1 = paraphrase, 0 = not paraphrase.
 """
 import os
+import re
 import sys
+import json
 import time
+import shutil
 import argparse
 import textwrap
 import warnings
+import subprocess
+import urllib.request
 from pathlib import Path
 
 os.environ.setdefault("USE_TF", "0")                       # transformers: do not import TensorFlow
 os.environ.setdefault("TOKENIZERS_PARALLELISM", "false")
+os.environ.setdefault("HF_HUB_DISABLE_PROGRESS_BARS", "1")  # no download / "Loading weights" bars
+os.environ.setdefault("TRANSFORMERS_VERBOSITY", "error")
+os.environ.setdefault("HF_HUB_VERBOSITY", "error")
 warnings.filterwarnings("ignore")
+import logging                                             # noqa: E402
+for _name in ("huggingface_hub", "transformers", "torch.distributed.elastic.multiprocessing.redirects"):
+    logging.getLogger(_name).setLevel(logging.ERROR)
+
+# first run: environment
+# demo.py first checks that the Python it was started with can load everything it needs. If it cannot (packages missing, or versions that clash, which is common in a long-used environment), it creates its own private
+# environment once, installs requirements.txt there, and reruns itself in it. The user's own environment is not changed.
+PRIVATE_ENV = Path(os.environ.get("CS6120_DEMO_ENV", Path.home() / ".cs6120_paraphrase_demo"))
+HEALTH_CHECK = ("import os; os.environ['USE_TF'] = '0'; "
+                "import numpy, pandas, scipy, sklearn, joblib, sacrebleu, nltk, sentencepiece, google.protobuf, torch; "
+                "from transformers import BertForSequenceClassification, DebertaV2ForSequenceClassification, "
+                "Qwen2ForCausalLM")
+
+
+def env_problem(python):
+    """None if `python` can import everything the demo needs, otherwise the last line of the error."""
+    try:
+        r = subprocess.run([str(python), "-c", HEALTH_CHECK], capture_output=True, text=True, timeout=600)
+    except Exception as e:
+        return f"{type(e).__name__}: {e}"
+    if r.returncode == 0:
+        return None
+    lines = [x for x in (r.stderr or r.stdout).strip().splitlines() if x.strip()]
+    return lines[-1][:200] if lines else f"exit code {r.returncode}"
+
+
+def private_python():
+    return PRIVATE_ENV / ("Scripts/python.exe" if sys.platform == "win32" else "bin/python")
+
+
+def pip_install(python, args):
+    return subprocess.call([str(python), "-m", "pip", "install", "--disable-pip-version-check", *args]) == 0
+
+
+def build_private_env():
+    """Create the private environment (if needed) and install requirements.txt into it. True on success."""
+    py = private_python()
+    if not py.exists():
+        print(f"  creating a private Python environment in {PRIVATE_ENV} (first run only) ...", flush=True)
+        if subprocess.call([sys.executable, "-m", "venv", str(PRIVATE_ENV)]) != 0 or not py.exists():
+            return False
+    print("  installing requirements.txt into it (first run only, a few minutes) ...", flush=True)
+    pip_install(py, ["--upgrade", "pip"])
+    if sys.platform == "win32" and shutil.which("nvidia-smi"):
+        # on Windows the default torch from pip has no GPU support: try the CUDA builds first
+        for cu in ("cu128", "cu126"):
+            if pip_install(py, ["torch", "--index-url", f"https://download.pytorch.org/whl/{cu}"]):
+                break
+    return pip_install(py, ["-r", str(Path(__file__).resolve().parent / "requirements.txt")])
+
+
+def ensure_environment():
+    if os.environ.get("CS6120_DEMO_CHILD") or "--no-install" in sys.argv:
+        return                                               # already in the private environment, or told not to
+    problem = env_problem(sys.executable)
+    if problem is None:
+        return                                               # this Python is fine: run here
+    print(f"this Python cannot run all of the demo ({problem})\n  Python: {sys.executable}", flush=True)
+    py = private_python()
+    if not (py.exists() and env_problem(py) is None):
+        if not build_private_env():
+            print("  could not set up the private environment; continuing with this Python "
+                  "(models that cannot load will be skipped)\n", flush=True)
+            return
+        problem = env_problem(py)
+        if problem is not None:
+            print(f"  the private environment still cannot load everything ({problem}); continuing anyway", flush=True)
+    print(f"  running the demo with {py}\n", flush=True)
+    env = dict(os.environ, CS6120_DEMO_CHILD="1")
+    sys.exit(subprocess.call([str(py), str(Path(__file__).resolve()), *sys.argv[1:]], env=env))
+
+
+ensure_environment()
 
 try:
     import numpy as np
     import pandas as pd
-    from scipy.stats import binomtest
-    from sklearn.metrics import accuracy_score, f1_score, roc_auc_score
-except ImportError as e:                                    # core packages missing: say how to fix, no traceback
-    sys.exit(f"demo.py needs numpy, pandas, scipy and scikit-learn ({e}).\n"
-             f"Install them with:  python -m pip install numpy pandas scipy scikit-learn joblib\n"
-             f"(or the full list:  python -m pip install -r requirements.txt)")
+except Exception as e:                                      # core packages missing: say how to fix, no traceback
+    sys.exit(f"demo.py could not import numpy/pandas: {type(e).__name__}: {e}\n"
+             f"Python used: {sys.executable}\n"
+             f"Fix: {sys.executable} -m pip install --upgrade -r requirements.txt")
 
 pd.set_option("display.width", 200)
-pd.set_option("display.max_columns", 30)
 pd.set_option("display.max_colwidth", 60)
 
-# --------------------------------------------------------------------------------------------- paths
+# --------------------------------------------------------------------------------------------- paths and models
 ROOT = Path(__file__).resolve().parent
-SPLITS = ROOT / "Data" / "splits"
-BASE_MODELS = ROOT / "Baseline model" / "models"
-BASE_PREDS = ROOT / "Baseline model" / "Baseline model Preds"
-BERT_PREDS = ROOT / "Encoder Models" / "BERT base model" / "BERT_base Preds"
-DEB_PREDS = ROOT / "Encoder Models" / "DeBERTa model" / "DeBERTa_v3_base" / "DeBERTa_v3_base_preds"
-DEBIAS_PREDS = ROOT / "Encoder Models" / "DeBERTa model" / "DeBERTa_debiased" / "DeBERTa_debiased_preds"
-QWEN_HF = ROOT / "LLM Models" / "Qwen Hugging Face Model" / "Qwen HF Preds"
-QWEN_OLL = ROOT / "LLM Models" / "Qwen Ollama Model" / "Qwen Preds"
-COMPARISON = ROOT / "comparison" / "comparison_results"
+DEMO_DATA = ROOT / "demo_data"       # small sample of the test splits (built by demo_data/make_demo_data.py)
+BASELINE_REPO = "Shadow895/baseline-model"                # the same three models on Hugging Face ({ds}/model.joblib)
 
 DATASETS = ["mrpc", "qqp", "paws"]
 NAME = {"mrpc": "MRPC", "qqp": "QQP", "paws": "PAWS"}
 SOURCE = {"mrpc": "news", "qqp": "quora", "paws": "wikipedia"}
-SEEDS = [42, 43, 44, 45, 46]
 
-# fine-tuned encoders on Hugging Face that run live (all trained on QQP), with the saved seed column they match
-HF_MODELS = [
-    ("bert_qqp", "BERT-base", "Shadow895/bert-base-paraphrase-qqp", "seed42", "pred_s42"),
-    ("deb_qqp", "DeBERTa-v3", "Shadow895/deberta-v3-base-qqp", None, "pred_s45"),
-    ("debias_qqp", "DeBERTa debiased", "Shadow895/deberta-v3-base-qqp-debiased", None, "pred_s45"),
+# fine-tuned encoders on Hugging Face: key -> (label, repository, subfolder)
+ENCODERS = {f"bert_{ds}": ("BERT-base", f"Shadow895/bert-base-paraphrase-{ds}", "seed42") for ds in DATASETS}
+ENCODERS.update({f"deb_{ds}": ("DeBERTa-v3", f"Shadow895/deberta-v3-base-{ds}", None) for ds in DATASETS})
+ENCODERS["debias_qqp"] = ("DeBERTa debiased", "Shadow895/deberta-v3-base-qqp-debiased", None)
+DEBERTA_TOKENIZER = "microsoft/deberta-v3-base"            # if a repo tokenizer was saved by a different version
+
+QWEN_HF, QWEN_REVISION = "Qwen/Qwen2.5-7B-Instruct", "a09a35458c702b33eeacc393d103063234e8bc28"
+QWEN_OLLAMA = "qwen2.5:7b-instruct-q4_K_M"
+GEN_CFG = dict(temperature=0.7, top_p=0.9, top_k=40, max_new_tokens=128)   # as in the project
+SEED = 42
+
+# --------------------------------------------------------------------------------------------- prompts (from the project)
+JUDGE_SYSTEM = (
+    "You are a paraphrase detector. Given two sentences, decide whether they "
+    "express the same meaning. Answer 'paraphrase' only if all key facts and "
+    "relations are preserved; otherwise 'not_paraphrase'. "
+    'Respond only with valid JSON: {"label": "paraphrase"} or {"label": "not_paraphrase"}.'
+)
+JUDGE_PREFILL = '{"label": "'
+JUDGE_SCHEMA = {"type": "object", "required": ["label"],
+                "properties": {"label": {"type": "string", "enum": ["paraphrase", "not_paraphrase"]}}}
+
+# Task A/B (prompt v3)
+PARA_SYSTEM = ("You are a precise paraphrasing assistant. Rewrite the given text using different wording "
+               "and sentence structure while preserving the exact meaning. Keep all names, numbers, places, "
+               "dates and relations unchanged. Do not add or remove information. Respond in English only. "
+               "Output only the paraphrase, nothing else.")
+TYPE_RULE = {"question": " The input is a question: the paraphrase must also be a question. Do not answer it.",
+             "statement": " The input is a statement: the paraphrase must also be a statement, not a question."}
+# Task C
+C_STYLES = {
+    "question": "Write one new question that someone might ask on a Q&A website like Quora, about the given topic.",
+    "news": "Write one new sentence in the style of a news report about the given topic. "
+            "Include a specific name, place, date or number.",
+    "encyclopedia": "Write one new factual sentence in the style of an encyclopedia about the given topic. "
+                    "Include a specific name, place, date or number.",
+}
+C_SUFFIX = " Make it original and 8 to 30 words long. Write in English and output only the sentence."
+C_TOPICS = ["sport", "science", "history", "food and cooking", "technology", "health", "travel", "music",
+            "business", "nature and animals"]
+C_PARAPHRASE = ("Rewrite the sentence with different words and structure, but keep the exact same meaning. "
+                "Keep all names, numbers, places, dates and relations unchanged, and do not add or remove "
+                "information. A statement must stay a statement, and a question must stay a question; do not "
+                "answer it. Write in English and output only the paraphrase.")
+# Task D
+D_COMMON = (" Keep every other word the same and keep the same style. "
+            "A statement must stay a statement, and a question must stay a question. "
+            "The result must be grammatical and natural. "
+            "If this change is not possible, output only NONE. "
+            "Write in English and output only the new sentence.")
+D_PROMPTS = {
+    "number": "Change one number, date or amount in the sentence so that its meaning changes." + D_COMMON,
+    "swap": ("Swap the positions of two names, places, objects or roles that are already in the sentence, "
+             "so that its meaning changes. Do not replace them with new words." + D_COMMON),
+    "negation": "Add or remove one negation, such as 'not' or 'never', so that the sentence means the opposite."
+                + D_COMMON,
+}
+
+# hand-written probes: one paraphrase and one of each kind of small meaning change
+PROBES = [
+    ("paraphrase", "The company announced record profits on Tuesday.",
+     "On Tuesday, the firm reported its highest ever earnings.", 1),
+    ("meaning flip", "The company announced record profits on Tuesday.",
+     "The company announced record losses on Tuesday.", 0),
+    ("negation", "The doctor approved the new treatment.", "The doctor did not approve the new treatment.", 0),
+    ("entity swap", "Alice sent the money to Bob.", "Bob sent the money to Alice.", 0),
+    ("changed detail", "The train leaves at 5 pm from Boston.", "The train leaves at 5 pm from Chicago.", 0),
+    ("changed number", "The store sold 200 units last week.", "The store sold 2,000 units last week.", 0),
+    ("related but different", "What is the capital of France?", "What is the weather like in Paris today?", 0),
 ]
-DEBERTA_TOKENIZER = "microsoft/deberta-v3-base"   # fallback if a repo tokenizer was saved by a newer transformers
 
 W = 100
 
@@ -81,89 +223,152 @@ def section(text):
     print(f"\n[{text}]")
 
 
-GAP = 3          # extra spaces between table columns
-
-
-def table(df, gap=GAP):
-    """Table as text with `gap` extra spaces between columns."""
+def show(df, indent=" ", gap=3):
+    """Table with `gap` extra spaces between columns and one empty line above it."""
     width = {c: max(len(str(c)), int(df[c].astype(str).str.len().max()) if len(df) else 0) + gap for c in df.columns}
-    return "\n" + df.to_string(index=False, col_space=width)      # one empty line before every table
-
-
-def show(df):
-    print(table(df))
+    print("\n" + textwrap.indent(df.to_string(index=False, col_space=width), indent))
 
 
 def wrap(label, text, width=W):
     return textwrap.fill(f"{label}{text}", width, subsequent_indent=" " * len(label))
 
 
-CHECKS = []      # (name, max difference, passed): recomputed numbers vs the saved result files
+def note(text):
+    print(f"  >>> {text}")
 
 
-def check_line(name, ours, saved, tol=0.0015):
-    """Record whether recomputed numbers match a saved results file (reported once, at the end)."""
-    try:
-        diff = float(np.nanmax(np.abs(np.asarray(ours, float) - np.asarray(saved, float)))) if len(ours) else np.nan
-    except ValueError:                                       # different lengths: the saved file changed
-        diff = np.inf
-    CHECKS.append((name, diff, bool(diff <= tol)))
+def root_cause(e):
+    """'Type: message' of the deepest exception in the chain (transformers wraps the real import error)."""
+    while (e.__cause__ or e.__context__) is not None:
+        e = e.__cause__ or e.__context__
+    msg = str(e).strip().splitlines()[-1][:160] if str(e).strip() else ""
+    if "Disk quota" in msg or "No space left" in msg:              # model downloads need about 20 GB in total
+        msg += " | the Hugging Face cache is full: set HF_HOME to a folder with more space and run again"
+    return f"{type(e).__name__}: {msg}"
 
 
-def fmt_ms(values):
-    return f"{np.mean(values):.3f}±{np.std(values, ddof=1):.3f}"
+def says(p):
+    return "PARA" if p > 0.5 else "NOT"
 
 
-def first_number(text):
-    return float(str(text).split("±")[0].strip())
-
-
-def need(path):
-    if not Path(path).exists():
-        sys.exit(f"\nMissing file: {Path(path).relative_to(ROOT)}\n"
-                 "Run demo.py from the project folder (it must sit at the repository root, next to 'Data/').")
-    return path
-
-
-# --------------------------------------------------------------------------------------------- metrics
-def specificity(y, pred):
-    neg = np.asarray(y) == 0
-    return float((np.asarray(pred)[neg] == 0).mean())
-
-
-def scores(y, pred, prob=None):
-    out = {"acc": accuracy_score(y, pred), "f1": f1_score(y, pred, zero_division=0), "spec": specificity(y, pred)}
-    out["auc"] = roc_auc_score(y, prob) if prob is not None and len(set(y)) > 1 else np.nan
+def cell(p, gold=None, prob=True):
+    """'PARA 0.97 ✓': decision, probability (if the model gives one), and ✓/✗ against the gold label."""
+    if p is None or (isinstance(p, float) and np.isnan(p)):
+        return "-"
+    out = f"{says(p)} {p:.2f}" if prob else says(p)
+    if gold is not None:
+        out += " ✓" if (p > 0.5) == bool(gold) else " ✗"
     return out
 
 
-def seed_scores(df, y):
-    """Accuracy, F1 and specificity for each of the 5 seed columns."""
-    per = [scores(y, df[f"pred_s{s}"].astype(int).values) for s in SEEDS]
-    return {k: [p[k] for p in per] for k in ("acc", "f1", "spec")}
+# --------------------------------------------------------------------------------------------- text helpers
+CJK = re.compile(r"[぀-ヿ㐀-鿿가-힯＀-￯]")
+QUESTION_START = re.compile(r"^(what|how|why|who|whom|whose|when|where|which|is|are|was|were|am|can|could|"
+                            r"do|does|did|should|would|will|shall|may|might|has|have|had)\b", re.I)
+NEG_WORDS = {"not", "no", "never", "none", "nobody", "nothing", "neither", "nor", "cannot", "without"}
 
 
-def mcnemar(y, pred_a, pred_b):
-    a, b = np.asarray(pred_a) == y, np.asarray(pred_b) == y
-    only_a, only_b = int((a & ~b).sum()), int((~a & b).sum())
-    p = binomtest(only_a, only_a + only_b, 0.5).pvalue if only_a + only_b else 1.0
-    return only_a, only_b, p
-
-
-# --------------------------------------------------------------------------------------------- baseline (TF-IDF + LR)
-import re
-from scipy.sparse import hstack, csr_matrix
+def words(s):
+    return re.findall(r"\w+", str(s).lower())
 
 
 def jaccard(s1, s2):
-    # same as the baseline notebook: shared words / all unique words in the pair
-    w1 = set(re.findall(r"\w+", str(s1).lower()))
-    w2 = set(re.findall(r"\w+", str(s2).lower()))
+    w1, w2 = set(words(s1)), set(words(s2))
     return len(w1 & w2) / len(w1 | w2) if (w1 | w2) else 0.0
 
 
+def unwrap(text):
+    return str(text).strip().replace('""', '"').strip('"').strip("'").strip()
+
+
+def source_is_question(dataset, text):
+    t = unwrap(text)
+    if dataset == "qqp":
+        return ("?" in t) or (bool(QUESTION_START.match(t)) and not t.endswith("."))
+    return t.endswith("?")
+
+
+def normalise(text, ds):
+    """MRPC and PAWS are Penn Treebank style, so Qwen's text is put into the same style (as in the project)."""
+    if ds in ("mrpc", "paws"):
+        try:
+            from nltk.tokenize import TreebankWordTokenizer
+            text = " ".join(TreebankWordTokenizer().tokenize(text))
+        except Exception:                                    # nltk missing: simple spacing before punctuation
+            text = re.sub(r"\s*([.,;:!?)])", r" \1", re.sub(r"([(])\s*", r"\1 ", text))
+        if ds == "mrpc":
+            text = text.replace("``", '"').replace("''", '"')
+    return " ".join(str(text).split())
+
+
+def negations(s):
+    return [w for w in re.findall(r"[\w']+", str(s).lower()) if w in NEG_WORDS or w.endswith("n't")]
+
+
+def numbers(s):
+    return re.findall(r"\d+(?:\.\d+)?", str(s).replace(",", ""))
+
+
+def bleu(hyp, ref):
+    try:
+        import sacrebleu
+        return sacrebleu.sentence_bleu(hyp, [ref]).score
+    except Exception:
+        return float("nan")
+
+
+def taskA_problems(src, gen):
+    """Task A filter from the project: reasons an output would be removed (empty list = kept)."""
+    s, g = str(src).strip(), str(gen).strip()
+    out = []
+    if not g:
+        out.append("empty")
+    if g.lower() == s.lower():
+        out.append("copy")
+    if re.search(r"^(?:here|sure|certainly)\b|paraphrase:", g, re.I):
+        out.append("extra text")
+    if unwrap(s).endswith("?") != unwrap(g).endswith("?"):
+        out.append("question/statement changed")
+    ratio = len(g) / max(len(s), 1)
+    if ratio < 0.5 or ratio > 2.0:
+        out.append("length change")
+    if CJK.search(g) and not CJK.search(s):
+        out.append("non-English text")
+    return out
+
+
+def taskD_problems(src, gen, edit):
+    """Task D filter from the project: reasons a near-miss would be removed (empty list = kept)."""
+    s, g = str(src).strip(), str(gen).strip()
+    out = []
+    if g == "" or g.upper().strip(". ") == "NONE":
+        return ["edit not possible (NONE)"]
+    if g.lower() == s.lower():
+        out.append("copy")
+    if re.search(r"^(?:here|sure|certainly)\b|paraphrase:|sentence:", g, re.I):
+        out.append("extra text")
+    if s.endswith("?") != g.endswith("?"):
+        out.append("question/statement changed")
+    ratio = len(g) / max(len(s), 1)
+    if ratio < 0.7 or ratio > 1.4:
+        out.append("length change")
+    if jaccard(s, g) < 0.7:
+        out.append("low word overlap")
+    if edit == "number":
+        missing = numbers(s) == numbers(g)
+    elif edit == "negation":
+        missing = (len(negations(s)) - len(negations(g))) % 2 == 0
+    else:
+        missing = jaccard(s, g) < 0.85 or words(s) == words(g)
+    if missing:
+        out.append("requested edit not found")
+    return out
+
+
+# --------------------------------------------------------------------------------------------- TF-IDF + LR baseline
 def build_features(vec, df):
     # same as the baseline notebook: cosine, Jaccard, length difference, |A - B|, A * B
+    from scipy.sparse import hstack, csr_matrix
     A, B = vec.transform(df["sentence1"]), vec.transform(df["sentence2"])
     cosine = np.asarray(A.multiply(B).sum(axis=1)).ravel()
     jac = np.array([jaccard(a, b) for a, b in zip(df["sentence1"], df["sentence2"])])
@@ -172,741 +377,747 @@ def build_features(vec, df):
     return hstack([simple, abs(A - B), A.multiply(B)]).tocsr()
 
 
-def load_baselines():
-    """The three saved TF-IDF + LR models (vectorizer, logistic regression). None if they cannot be loaded."""
-    import joblib
-    models = {}
-    for ds in DATASETS:
+class Baseline:
+    """Our trained TF-IDF + LR models, downloaded from Hugging Face (one model.joblib per dataset).
+    The features are computed by build_features above (the same code as the baseline notebook)."""
+
+    def __init__(self):
+        self.models = {}
         try:
-            models[ds] = joblib.load(BASE_MODELS / f"baseline_{ds}.joblib")
-        except Exception as e:                               # e.g. very different scikit-learn version
-            print(f"  baseline_{ds}.joblib could not be loaded ({type(e).__name__}): saved predictions used")
-    return models
+            import joblib
+            from huggingface_hub import hf_hub_download
+            for ds in DATASETS:
+                self.models[ds] = joblib.load(hf_hub_download(BASELINE_REPO, f"{ds}/model.joblib"))
+            self.status = f"TF-IDF + LR: our trained models, from Hugging Face {BASELINE_REPO}"
+        except Exception as e:
+            self.status = f"TF-IDF + LR: NOT available ({root_cause(e)})"
+            self.models = {}
+
+    def predict(self, ds, pairs):
+        if ds not in self.models:
+            return [None] * len(pairs)
+        vec, lr = self.models[ds]
+        df = pd.DataFrame({"sentence1": [str(a) for a, _ in pairs], "sentence2": [str(b) for _, b in pairs]})
+        return list(lr.predict_proba(build_features(vec, df))[:, 1])
 
 
-def baseline_prob(model, s1, s2):
-    vec, lr = model
-    df = pd.DataFrame({"sentence1": list(map(str, s1)), "sentence2": list(map(str, s2))})
-    return lr.predict_proba(build_features(vec, df))[:, 1]
+# --------------------------------------------------------------------------------------------- broken torchvision
+def guard_torchvision():
+    """Text models never need torchvision, but recent transformers imports it whenever it is installed. If the installed
+    torchvision does not match torch (a common leftover after upgrading torch), every model fails to load. Test it in a
+    separate process and, if it is broken, tell transformers it is not installed."""
+    import importlib.util
+    try:
+        if importlib.util.find_spec("torchvision") is None:
+            return
+    except (ImportError, ValueError):
+        return
+    try:
+        ok = subprocess.run([sys.executable, "-c", "import torch, torchvision"], capture_output=True,
+                            timeout=120).returncode == 0
+    except Exception:
+        ok = True
+    if ok:
+        return
+    try:
+        import transformers.utils
+        import transformers.utils.import_utils as iu
+        no = lambda *a, **k: False  # noqa: E731
+        for mod in (iu, transformers.utils):
+            for name in ("is_torchvision_available", "is_torchvision_v2_available"):
+                if hasattr(mod, name):
+                    setattr(mod, name, no)
+        if hasattr(iu, "_torchvision_available"):
+            iu._torchvision_available = False
+        print("  note: the installed torchvision does not match torch; it is not needed here, so it is ignored")
+    except Exception:
+        pass
 
 
-# --------------------------------------------------------------------------------------------- encoders from Hugging Face
+# --------------------------------------------------------------------------------------------- encoders (Hugging Face)
 class Encoders:
-    """Loads each fine-tuned encoder once and returns P(paraphrase) for sentence pairs."""
+    """Downloads each fine-tuned encoder once (Hugging Face cache) and returns P(paraphrase) for sentence pairs."""
 
-    def __init__(self, enabled):
-        self.enabled, self.cache, self.device = enabled, {}, "cpu"
-        self.status = "off (--cached): saved predictions only"
-        if enabled:
+    def __init__(self):
+        self.cache, self.failed, self.ok = {}, {}, False
+        try:
+            import torch, transformers  # noqa: F401
+            transformers.logging.set_verbosity_error()
             try:
-                import torch, transformers  # noqa: F401
-                transformers.logging.set_verbosity_error()
-                self.device = "cuda" if torch.cuda.is_available() else "cpu"
-                self.status = f"live: fine-tuned encoders from Hugging Face on {self.device}"
-            except Exception as e:
-                self.fallback(f"torch/transformers not available ({type(e).__name__})")
-
-    def fallback(self, reason):
-        """Switch to the saved predictions for the rest of the run, and say why."""
-        self.enabled, self.cache = False, {}
-        self.status = f"FALLBACK to saved predictions: {reason}"
-        print(f"\n  >>> live models unavailable: {reason}\n  >>> continuing with the saved predictions "
-              "(same models, outputs saved during the project)")
+                transformers.utils.logging.disable_progress_bar()
+            except Exception:
+                pass
+            try:
+                from huggingface_hub.utils import disable_progress_bars
+                disable_progress_bars()
+            except Exception:
+                pass
+            self.device = "cuda" if torch.cuda.is_available() else "cpu"
+            self.ok = True
+            self.status = f"BERT / DeBERTa: our fine-tuned models from Hugging Face, running on {self.device}"
+        except Exception as e:
+            self.status = (f"BERT / DeBERTa: NOT available, torch/transformers missing ({type(e).__name__}); "
+                           "install with: python -m pip install -r requirements.txt")
 
     def predict(self, key, pairs, bs=32):
-        """pairs: list of (s1, s2). Returns probabilities, or None when running without models."""
-        if not self.enabled:
-            return None
+        """List of P(paraphrase), or Nones if this model cannot run (the reason is printed once)."""
+        if not self.ok or key in self.failed:
+            return [None] * len(pairs)
         try:
             return self._predict(key, pairs, bs)
-        except Exception as e:                               # no internet, download blocked, out of memory, ...
-            self.fallback(f"{type(e).__name__}: {str(e).splitlines()[0][:120] if str(e) else ''}")
-            return None
+        except Exception as e:
+            self.failed[key] = root_cause(e)
+            note(f"{ENCODERS[key][1]} could not run ({self.failed[key]})")
+            return [None] * len(pairs)
+
+    def _load(self, key):
+        from transformers import AutoTokenizer, AutoModelForSequenceClassification
+        label, repo, sub = ENCODERS[key]
+        kw = {"subfolder": sub} if sub else {}
+        print(f"  loading {repo}{'/' + sub if sub else ''} (downloaded on the first run, then from the cache)",
+              flush=True)
+        try:
+            tok = AutoTokenizer.from_pretrained(repo, **kw)
+        except (AttributeError, TypeError, ValueError):     # tokenizer files written by a different version
+            tok = AutoTokenizer.from_pretrained(DEBERTA_TOKENIZER)
+        model = AutoModelForSequenceClassification.from_pretrained(repo, **kw).to(self.device).eval()
+        self.cache[key] = (tok, model)
 
     def _predict(self, key, pairs, bs):
         import torch
-        from transformers import AutoTokenizer, AutoModelForSequenceClassification
         if key not in self.cache:
-            _, label, repo, sub, _ = next(m for m in HF_MODELS if m[0] == key)
-            kw = {"subfolder": sub} if sub else {}
-            try:
-                tok = AutoTokenizer.from_pretrained(repo, **kw)
-            except (AttributeError, TypeError, ValueError):
-                tok = AutoTokenizer.from_pretrained(DEBERTA_TOKENIZER)
-            self.cache[key] = (tok, AutoModelForSequenceClassification.from_pretrained(repo, **kw).to(self.device).eval())
+            self._load(key)
         tok, model = self.cache[key]
         out = []
         with torch.no_grad():
             for i in range(0, len(pairs), bs):
                 a, b = zip(*pairs[i:i + bs])
-                enc = tok(list(a), list(b), truncation=True, max_length=128, padding=True,
-                          return_tensors="pt").to(self.device)
-                out.append(torch.softmax(model(**enc).logits.float(), -1)[:, 1].cpu().numpy())
-        return np.concatenate(out)
+                enc = tok([str(x) for x in a], [str(x) for x in b], truncation=True, max_length=128,
+                          padding=True, return_tensors="pt").to(self.device)
+                out += torch.softmax(model(**enc).logits.float(), -1)[:, 1].cpu().tolist()
+        return out
+
+    def release(self, keep=()):
+        """Free memory: drop loaded models except those in `keep`."""
+        for k in [k for k in self.cache if k not in keep]:
+            del self.cache[k]
+
+
+# --------------------------------------------------------------------------------------------- Qwen2.5-7B-Instruct
+def total_ram_gb():
+    """Physical memory in GB (0 if unknown)."""
+    try:
+        if sys.platform == "win32":
+            import ctypes
+
+            class MEM(ctypes.Structure):
+                _fields_ = [("dwLength", ctypes.c_ulong), ("dwMemoryLoad", ctypes.c_ulong),
+                            ("ullTotalPhys", ctypes.c_ulonglong), ("ullAvailPhys", ctypes.c_ulonglong),
+                            ("ullTotalPageFile", ctypes.c_ulonglong), ("ullAvailPageFile", ctypes.c_ulonglong),
+                            ("ullTotalVirtual", ctypes.c_ulonglong), ("ullAvailVirtual", ctypes.c_ulonglong),
+                            ("ullAvailExtendedVirtual", ctypes.c_ulonglong)]
+            m = MEM()
+            m.dwLength = ctypes.sizeof(MEM)
+            ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(m))
+            return m.ullTotalPhys / 1e9
+        if sys.platform == "darwin":
+            return int(subprocess.check_output(["sysctl", "-n", "hw.memsize"])) / 1e9
+        return os.sysconf("SC_PAGE_SIZE") * os.sysconf("SC_PHYS_PAGES") / 1e9
+    except Exception:
+        return 0.0
+
+
+CPU_RAM_NEEDED = 20        # GB: Qwen2.5-7B in bf16 takes about 15 GB of memory
+
+
+class LLM:
+    """Qwen2.5-7B-Instruct through Hugging Face (GPU) or Ollama (CPU). judge() and chat() run the model now."""
+
+    def __init__(self, choice):
+        self.backend, self.ready, self.status, self.choice = None, False, "", choice
+        self.url = os.environ.get("OLLAMA_HOST", "http://localhost:11434")
+        if not self.url.startswith("http"):
+            self.url = "http://" + self.url
+        self.opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))   # local server: no proxy
+        if choice == "none":
+            self.status = "Qwen2.5-7B: off (--llm none)"
+            return
+        cuda, gpu_gb = False, 0.0
+        try:
+            import torch
+            cuda = torch.cuda.is_available()
+            gpu_gb = torch.cuda.get_device_properties(0).total_memory / 1e9 if cuda else 0.0
+        except Exception:
+            pass
+        if choice == "auto" and cuda and gpu_gb < 17:        # Qwen2.5-7B in bf16 needs about 16 GB
+            cuda = False
+        if choice == "hf" or (choice == "auto" and cuda):
+            self.device = "cuda" if self._cuda() else "cpu"
+            self.backend = "hf"
+            self.status = (f"Qwen2.5-7B: Hugging Face {QWEN_HF}, bf16 on {self.device}"
+                           + ("" if self.device == "cuda" else " (slow: expect 10-30 minutes, needs ~16 GB RAM)"))
+        elif choice in ("ollama", "auto"):
+            reason = self._ollama_setup()
+            ram = total_ram_gb()
+            if reason is not None and choice == "auto" and self._interactive():
+                can_cpu = self._torch_ok() and ram >= CPU_RAM_NEEDED
+                print(f"\n  No GPU found, and Ollama is not ready ({reason.replace('no GPU, and ', '')}).\n"
+                      "  Qwen2.5-7B runs much faster through Ollama (a few minutes instead of 10-30).\n"
+                      "  To use it: install Ollama from https://ollama.com, open it, then press Enter here.\n"
+                      + ("  Or just press Enter to continue without it (Qwen on the CPU, slow)."
+                         if can_cpu else
+                         f"  Or just press Enter to continue without it (this computer has {ram:.0f} GB RAM, too\n"
+                         "  little for Qwen on the CPU, so Qwen and Step 2 are skipped; the other models still run)."),
+                      flush=True)
+                try:
+                    input("  > ")
+                except (EOFError, KeyboardInterrupt):
+                    print()
+                reason = self._ollama_setup()                 # check again: Ollama may have been installed now
+            if reason is None:
+                self.backend = "ollama"
+                self.status = f"Qwen2.5-7B: Ollama {QWEN_OLLAMA} (4-bit), on this computer"
+            elif choice == "auto" and self._torch_ok() and ram >= CPU_RAM_NEEDED:
+                self.backend, self.device = "hf", "cpu"       # no GPU, no Ollama: Hugging Face on the CPU
+                self.status = (f"Qwen2.5-7B: Hugging Face {QWEN_HF}, bf16 on cpu ({reason}; {ram:.0f} GB RAM)."
+                               "\n      This is slow: expect 10-30 minutes. Install Ollama (https://ollama.com) "
+                               "for a run of a few minutes.")
+            else:
+                why = reason if ram >= CPU_RAM_NEEDED or not ram else \
+                    f"{reason}, and {ram:.0f} GB RAM is too little to run it from Hugging Face on the CPU"
+                self.status = ("Qwen2.5-7B: NOT available: " + why + "\n      To run Qwen without a GPU: "
+                               "install Ollama from https://ollama.com, start it, and run demo.py again "
+                               f"(the model {QWEN_OLLAMA}, ~4.7 GB, is pulled automatically).")
+
+    @staticmethod
+    def _interactive():
+        """True when someone can answer a prompt (a terminal, VS Code's Run button included)."""
+        try:
+            return sys.stdin is not None and sys.stdin.isatty() and sys.stdout.isatty()
+        except Exception:
+            return False
+
+    @staticmethod
+    def _torch_ok():
+        try:
+            import torch, transformers  # noqa: F401
+            return True
+        except Exception:
+            return False
+
+    @staticmethod
+    def _cuda():
+        try:
+            import torch
+            return torch.cuda.is_available()
+        except Exception:
+            return False
+
+    # ---------------- Ollama
+    def _get(self, path, timeout=3):
+        with self.opener.open(self.url + path, timeout=timeout) as r:
+            return json.loads(r.read())
+
+    def _post(self, path, body, timeout=900):
+        req = urllib.request.Request(self.url + path, data=json.dumps(body).encode(),
+                                     headers={"Content-Type": "application/json"})
+        return self.opener.open(req, timeout=timeout)
+
+    def _ollama_setup(self):
+        """None if Ollama is ready with the model, else the reason. Starts the server and pulls the model if needed."""
+        try:
+            self._get("/api/tags")
+        except Exception:
+            exe = shutil.which("ollama")
+            if not exe:
+                return "no GPU, and Ollama is not installed"
+            print("  starting the Ollama server ...", flush=True)
+            subprocess.Popen([exe, "serve"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            for _ in range(30):
+                time.sleep(1)
+                try:
+                    self._get("/api/tags")
+                    break
+                except Exception:
+                    pass
+            else:
+                return f"Ollama is installed but its server did not start at {self.url}"
+        names = [m.get("name", "") for m in self._get("/api/tags").get("models", [])]
+        if QWEN_OLLAMA not in names:
+            print(f"  pulling {QWEN_OLLAMA} with Ollama (~4.7 GB, first run only) ...", flush=True)
+            try:
+                last = -10
+                with self._post("/api/pull", {"model": QWEN_OLLAMA, "stream": True}, timeout=7200) as r:
+                    for line in r:
+                        msg = json.loads(line)
+                        if msg.get("error"):
+                            return f"Ollama could not pull {QWEN_OLLAMA}: {msg['error']}"
+                        if msg.get("total") and msg.get("completed"):
+                            pct = int(100 * msg["completed"] / msg["total"])
+                            if pct >= last + 10:
+                                print(f"    {pct}%", flush=True)
+                                last = pct
+            except Exception as e:
+                return f"Ollama could not pull {QWEN_OLLAMA} ({type(e).__name__})"
+        return None
+
+    def _ollama_chat(self, messages, options, fmt=None):
+        body = {"model": QWEN_OLLAMA, "messages": messages, "stream": False, "options": options}
+        if fmt:
+            body["format"] = fmt
+        with self._post("/api/chat", body) as r:
+            return json.loads(r.read())["message"]["content"]
+
+    # ---------------- Hugging Face
+    def _hf_load(self):
+        import torch
+        from transformers import AutoTokenizer, AutoModelForCausalLM
+        print(f"  loading {QWEN_HF} (~15 GB download on the first run) ...", flush=True)
+        self.tok = AutoTokenizer.from_pretrained(QWEN_HF, revision=QWEN_REVISION, padding_side="left")
+        try:
+            import accelerate  # noqa: F401              loads the weights without a second copy in memory
+            kw = {"low_cpu_mem_usage": True}
+        except Exception:
+            kw = {}
+        self.model = AutoModelForCausalLM.from_pretrained(
+            QWEN_HF, revision=QWEN_REVISION, torch_dtype=torch.bfloat16, **kw).to(self.device).eval()
+        msgs = lambda a, b: self.tok.apply_chat_template(  # noqa: E731
+            [{"role": "system", "content": JUDGE_SYSTEM}, {"role": "user", "content": f"Sentence 1: {a}\nSentence 2: {b}"}],
+            tokenize=False, add_generation_prompt=True) + JUDGE_PREFILL
+        self._judge_prompt = msgs
+        base = self.tok(msgs("a", "b"), add_special_tokens=False).input_ids
+        first = lambda cand: self.tok(msgs("a", "b") + cand, add_special_tokens=False).input_ids[len(base)]  # noqa: E731
+        self.id_para, self.id_not = first("paraphrase"), first("not_paraphrase")
+        special = set(self.tok.all_special_ids)              # tokens with Chinese/Japanese/Korean text are blocked
+        self.suppress = [i for i in range(len(self.tok)) if i not in special and CJK.search(self.tok.decode([i]))]
+
+    def _ensure(self):
+        if self.backend == "hf" and not self.ready:
+            self._hf_load()
+        self.ready = True
+
+    # ---------------- public
+    def judge(self, pairs):
+        """P(paraphrase) per pair (Hugging Face: from the next-token logits; Ollama: 1.0 or 0.0 from the label)."""
+        if not self.backend:
+            return [None] * len(pairs)
+        try:
+            self._ensure()
+            if self.backend == "hf":
+                import torch
+                out = []
+                with torch.no_grad():
+                    for i in range(0, len(pairs), 16):
+                        texts = [self._judge_prompt(a, b) for a, b in pairs[i:i + 16]]
+                        enc = self.tok(texts, return_tensors="pt", padding=True, add_special_tokens=False).to(self.device)
+                        logits = self.model(input_ids=enc.input_ids, attention_mask=enc.attention_mask).logits[:, -1, :].float()
+                        two = torch.stack([logits[:, self.id_not], logits[:, self.id_para]], dim=1)
+                        out += torch.softmax(two, 1)[:, 1].cpu().tolist()
+                return out
+            out = []
+            for a, b in pairs:
+                text = self._ollama_chat(
+                    [{"role": "system", "content": JUDGE_SYSTEM}, {"role": "user", "content": f"Sentence 1: {a}\nSentence 2: {b}"}],
+                    {"temperature": 0.0, "seed": SEED, "num_ctx": 2048, "num_predict": 20}, fmt=JUDGE_SCHEMA)
+                out.append(1.0 if json.loads(text)["label"] == "paraphrase" else 0.0)
+            return out
+        except Exception as e:
+            self._fail(e)
+            return self.judge(pairs) if self.backend == "ollama" else [None] * len(pairs)
+
+    def chat(self, system, user, attempt=0):
+        """Generated text (sampling settings as in the project), or None if Qwen cannot run."""
+        if not self.backend:
+            return None
+        try:
+            self._ensure()
+            if self.backend == "hf":
+                import torch
+                prompt = self.tok.apply_chat_template([{"role": "system", "content": system},
+                                                       {"role": "user", "content": user}],
+                                                      tokenize=False, add_generation_prompt=True)
+                enc = self.tok([prompt], return_tensors="pt").to(self.device)
+                torch.manual_seed(SEED + attempt)
+                with torch.no_grad():
+                    out = self.model.generate(input_ids=enc.input_ids, attention_mask=enc.attention_mask, do_sample=True, pad_token_id=self.tok.pad_token_id or
+                                              self.tok.eos_token_id, suppress_tokens=self.suppress or None, **GEN_CFG)
+                return self.tok.decode(out[0, enc.input_ids.shape[1]:], skip_special_tokens=True).strip()
+            opts = {"temperature": GEN_CFG["temperature"], "top_p": GEN_CFG["top_p"], "top_k": GEN_CFG["top_k"],
+                    "num_predict": GEN_CFG["max_new_tokens"], "seed": SEED + attempt}
+            return self._ollama_chat([{"role": "system", "content": system}, {"role": "user", "content": user}],
+                                     opts).strip()
+        except Exception as e:
+            self._fail(e)
+            return self.chat(system, user, attempt) if self.backend == "ollama" else None
+
+    @property
+    def prob(self):
+        return self.backend == "hf"                          # Ollama gives a label only
+
+    def _fail(self, e):
+        self.status = f"Qwen2.5-7B: stopped after an error ({root_cause(e)})"
+        note(self.status)
+        self.backend = None
+        if self.choice == "auto" and not getattr(self, "_tried_ollama", False):
+            self._tried_ollama = True                         # GPU path failed: try Ollama once
+            self.model = None
+            reason = self._ollama_setup()
+            if reason is None:
+                self.backend, self.ready = "ollama", True
+                self.status = f"Qwen2.5-7B: Ollama {QWEN_OLLAMA} (4-bit), after the GPU path failed"
+                note("continuing with " + self.status.split(": ", 1)[1])
 
 
 # --------------------------------------------------------------------------------------------- data
-def load_csv(path):
-    return pd.read_csv(need(path), keep_default_na=False)
+def demo_file(name):
+    path = DEMO_DATA / name
+    if not path.exists():
+        sys.exit(f"\nMissing file: {path.relative_to(ROOT)}\n"
+                 "Run demo.py from the repository root (it must sit next to the 'demo_data' folder).")
+    return pd.read_csv(path, keep_default_na=False)
 
 
-def load_identification():
-    """Test split of each dataset with every model's saved output, row-aligned with the split."""
-    tables = {}
-    for ds in DATASETS:
-        t = load_csv(SPLITS / f"{ds}_test.csv")
-        t["label"] = t.label.astype(int)
-        t["jaccard"] = [jaccard(a, b) for a, b in zip(t.sentence1, t.sentence2)]
-        sources = {
-            "base_in": BASE_PREDS / f"baseline_{ds}_to_{ds}.csv",
-            "base_qqp": BASE_PREDS / f"baseline_qqp_to_{ds}.csv",
-            "bert_in": BERT_PREDS / f"bert_{ds}_to_{ds}.csv",
-            "deb_in": DEB_PREDS / f"deberta_{ds}_to_{ds}.csv",
-            "bert_qqp": BERT_PREDS / f"bert_qqp_to_{ds}.csv",
-            "deb_qqp": DEB_PREDS / f"deberta_qqp_to_{ds}.csv",
-            "debias_qqp": DEBIAS_PREDS / f"deberta_debias_qqp_to_{ds}.csv",
-        }
-        seeds = {}
-        for key, path in sources.items():
-            if not path.exists():                            # e.g. baseline QQP -> MRPC was never saved
-                continue
-            p = load_csv(path)
-            assert len(p) == len(t) and (p.sentence1.values == t.sentence1.values).all(), f"{path.name} not aligned"
-            t[f"{key}_prob"] = p.prob.astype(float).values
-            if "pred_s42" in p:
-                seeds[key] = p[[f"pred_s{s}" for s in SEEDS]].astype(int).reset_index(drop=True)
-            else:
-                t[f"{key}_pred"] = p.pred.astype(int).values
-        q = load_csv(QWEN_HF / f"qwen_hf_{ds}_results.csv")
-        t["qwen_prob"], t["qwen_pred"] = q.qwen_logit_prob.astype(float).values, q.pred.astype(int).values
-        o = load_csv(QWEN_OLL / f"qwen_{ds}_results.csv")
-        t["ollama_pred"] = o.pred.astype(int).values
-        tables[ds] = {"test": t, "seeds": seeds}
-    return tables
+def load_test(ds):
+    """The demo's sample of one test split, indexed by the row number in the full test split."""
+    t = demo_file("test_sample.csv")
+    t = t[t.dataset == ds].set_index("test_row")
+    t["label"] = t.label.astype(int)
+    return t
 
 
-# --------------------------------------------------------------------------------------------- example selection
-def pick_examples(t, ds, n):
-    """Fixed, rule-based picks (same rows every run): a clear paraphrase, a clear non-paraphrase, then hard cases."""
-    judge_cols = ["base_in_prob", "bert_in_prob", "deb_in_prob", "qwen_prob"]
-    right = np.column_stack([((t[c] > 0.5).astype(int) == t.label) for c in judge_cols])
-    length = t.sentence1.str.len() + t.sentence2.str.len()
-    readable = (length > 60) & (length < 260)
-    picks = []
-
-    def take(mask, why, key=length):
-        cand = t[mask & readable & ~t.index.isin([i for i, _ in picks])]
-        if len(cand):
-            picks.append((int(key[cand.index].idxmin()), why))
-
-    take((t.label == 1) & right.all(1), "easy: in-domain models and Qwen all right (paraphrase)")
-    take((t.label == 0) & right.all(1), "easy: in-domain models and Qwen all right (not paraphrase)")
-    if ds == "paws":
-        # same words, different meaning: the overlap baseline is fooled, DeBERTa is not
-        take((t.label == 0) & (t.jaccard >= 0.9) & (t.base_in_prob > 0.5) & (t.deb_in_prob < 0.5),
-             "word-swap trap: same words, different meaning")
-    disagreement = -np.minimum(right.sum(1), len(judge_cols) - right.sum(1))   # most split decision first
-    while len(picks) < n + 3:
-        before = len(picks)
-        take(pd.Series(right.sum(1) < len(judge_cols), index=t.index), "models disagree",
-             key=pd.Series(disagreement * 1000 + length.values, index=t.index))
-        if len(picks) == before:
-            break
-    # most informative first: the PAWS word-swap trap, then pairs where models disagree, then the easy pairs
-    order = {"word-swap trap": 0, "models disagree": 1}
-    picks.sort(key=lambda p: next((v for k_, v in order.items() if p[1].startswith(k_)), 2))
-    return picks[:n]
+def sample_rows(t, n, seed, label=None):
+    """n random rows (half paraphrases, half not, unless label is given)."""
+    rng = np.random.default_rng(seed)
+    if label is not None:
+        ok = t[t.label == label]
+        return ok.loc[rng.choice(ok.index, size=min(n, len(ok)), replace=False)]
+    pos, neg = t[t.label == 1], t[t.label == 0]
+    k = (n + 1) // 2
+    idx = list(rng.choice(pos.index, size=min(k, len(pos)), replace=False)) + \
+        list(rng.choice(neg.index, size=min(n - k, len(neg)), replace=False))
+    return t.loc[sorted(idx)]
 
 
-def says(p):
-    return "PARA" if p > 0.5 else "NOT"
+def saved_decisions(key, rows):
+    """The decision our full test-set run made on these rows (stored in the demo sample), or None."""
+    col = f"full_run_{key}"
+    return rows[col].astype(int).values if col in rows else None
 
 
 # --------------------------------------------------------------------------------------------- STEP 1
-def step_identification(args, enc, results):
+def run_models(ds, pairs, base, enc, llm, models):
+    """Run every model in `models` on the pairs now. Returns {column name: list of P(paraphrase)}."""
+    out = {}
+    for name, how in models:
+        if how == "tfidf":
+            out[name] = base.predict(ds, pairs)
+        elif how == "qwen":
+            out[name] = llm.judge(pairs)
+        else:
+            out[name] = enc.predict(how, pairs)
+    return out
+
+
+def step_identification(args, base, enc, llm):
     banner("STEP 1  PARAPHRASE IDENTIFICATION")
-    tables = load_identification()
 
-    # ---- 1.1 data ----
-    section("1.1 data (Data/splits): label 1 = paraphrase, 0 = not paraphrase")
-    rows, majority_label = [], {}
-    for ds in DATASETS:
-        tr, dv, te = (load_csv(SPLITS / f"{ds}_{s}.csv") for s in ("train", "dev", "test"))
-        majority_label[ds] = int(tr.label.astype(int).mode()[0])                 # most common training label
-        rows.append({"dataset": NAME[ds], "source": SOURCE[ds], "train": len(tr), "dev": len(dv), "test": len(te),
-                     "% paraphrase (test)": round(100 * te.label.astype(int).mean(), 1)})
-    show(pd.DataFrame(rows))
+    section("1.1 data: label 1 = paraphrase, 0 = not paraphrase")
+    sizes = demo_file("split_sizes.csv").set_index("dataset")
+    tests = {ds: load_test(ds) for ds in DATASETS}
+    show(pd.DataFrame([{"dataset": NAME[ds], "source": SOURCE[ds], "train": sizes.train[ds], "dev": sizes.dev[ds],
+                        "test": sizes.test[ds], "% paraphrase (test)": sizes.pct_paraphrase_test[ds],
+                        "in demo_data": len(tests[ds])} for ds in DATASETS]))
+    print(" demo_data/test_sample.csv holds a fixed random sample of each test split (half paraphrases);"
+          "\n the demo picks its pairs from it")
 
-    # the TF-IDF baseline runs live on every test set; its predictions must equal the saved ones (reported in checks)
-    baselines = load_baselines()
-    agree = []
-    for tr_ds, te_ds in [("mrpc", "mrpc"), ("qqp", "qqp"), ("paws", "paws"), ("qqp", "paws"), ("qqp", "mrpc")]:
-        if tr_ds not in baselines:
-            continue
-        t = tables[te_ds]["test"]
-        p = baseline_prob(baselines[tr_ds], t.sentence1, t.sentence2)
-        key = "base_in" if tr_ds == te_ds else "base_qqp"
-        if t.get(f"{key}_pred") is not None:
-            agree.append(((p > 0.5).astype(int) != t[f"{key}_pred"]).mean())
-        t[f"{key}_prob"] = p                                 # live outputs replace saved ones from here on
-    if agree:
-        check_line("TF-IDF baseline run now = saved predictions", agree, np.zeros(len(agree)), tol=0)
-    if enc.enabled:
-        print(f"\n  loading 3 fine-tuned encoders from Hugging Face on {enc.device} (first run downloads ~1.9 GB) ...")
+    section(f"1.2 random test pairs ({args.n} per dataset, seed {args.seed}): every model runs on them now")
+    print(" each model was trained on the dataset the pair comes from; Qwen is zero-shot")
+    all_gold, all_pred = [], {}
+    for k, ds in enumerate(DATASETS):
+        rows = sample_rows(tests[ds], args.n, args.seed + k)
+        pairs = list(zip(rows.sentence1, rows.sentence2))
+        print(f"\n ── {NAME[ds]}: test rows {', '.join(map(str, rows.index))}")
+        for j, (a, b) in enumerate(pairs, 1):
+            print(wrap(f" {j}. s1: ", a))
+            print(wrap("    s2: ", b))
+        models = [("TF-IDF + LR", "tfidf"), ("BERT-base", f"bert_{ds}"), ("DeBERTa-v3", f"deb_{ds}"),
+                  ("Qwen2.5-7B", "qwen")]
+        preds = run_models(ds, pairs, base, enc, llm, models)
+        gold = rows.label.values
+        tab = pd.DataFrame({"#": range(1, len(rows) + 1), "gold": ["PARA" if g else "NOT" for g in gold]})
+        for name, p in preds.items():
+            if any(v is not None for v in p):                # models that cannot run get no column
+                tab[name] = [cell(v, g, prob=(name != "Qwen2.5-7B" or llm.prob)) for v, g in zip(p, gold)]
+        show(tab, indent="   ")
+        # accuracy on these pairs, and agreement with our full test-set run
+        acc, same = [], []
+        saved_key = {"TF-IDF + LR": "tfidf", "BERT-base": "bert", "DeBERTa-v3": "deberta",
+                     "Qwen2.5-7B": "qwen_hf" if llm.backend == "hf" else "qwen_ollama"}
+        for name, p in preds.items():
+            if any(v is None for v in p):
+                continue
+            dec = (np.array(p) > 0.5).astype(int)
+            acc.append(f"{name} {int((dec == gold).sum())}/{len(gold)}")
+            all_pred.setdefault(name, []).extend(dec.tolist())
+            s = saved_decisions(saved_key[name], rows)
+            if s is not None:
+                same.append(f"{name} {int((dec == s).sum())}/{len(gold)}")
+        all_gold += gold.tolist()
+        print(f"\n   correct on these pairs:        {' | '.join(acc) if acc else '-'}")
+        if same:
+            print(f"   same decision as our full run: {' | '.join(same)}")
+        enc.release(keep=("deb_qqp", "bert_qqp"))           # in-domain models of this dataset are done
 
-    # ---- 1.2 examples ----
-    section(f"1.2 examples: how each model labels the same pair ({args.n} per dataset)")
-    picks = {ds: pick_examples(tables[ds]["test"], ds, args.n) for ds in DATASETS}
-    pairs = [(str(tables[ds]["test"].sentence1[i]), str(tables[ds]["test"].sentence2[i]))
-             for ds in DATASETS for i, _ in picks[ds]]
-    live = {key: enc.predict(key, pairs) for key, *_ in HF_MODELS} if enc.enabled else {}
-    live = {k_: v_ for k_, v_ in live.items() if v_ is not None}
-    if not enc.enabled:
-        print(f"  fine-tuned encoders: {enc.status}")
-    k = 0
-    for ds in DATASETS:
-        t = tables[ds]["test"]
-        for i, why in picks[ds]:
-            r = t.loc[i]
-            print(f"\n ── {NAME[ds]} test pair {i} | gold: {'paraphrase' if r.label else 'NOT paraphrase'} | "
-                  f"word overlap {r.jaccard:.2f} | {why}")
-            print(wrap(" s1: ", r.sentence1))
-            print(wrap(" s2: ", r.sentence2))
-            mrows = [("TF-IDF + LR (baseline)", NAME[ds], r.base_in_prob)]
-            if ds != "qqp":                                  # for QQP pairs, the QQP models below are in-domain
-                mrows += [("BERT-base", NAME[ds], r.bert_in_prob), ("DeBERTa-v3", NAME[ds], r.deb_in_prob)]
-            for key, label, *_ in HF_MODELS:
-                mrows.append((label, "QQP", live[key][k] if key in live else r[f"{key}_prob"]))
-            mrows.append(("Qwen2.5-7B", "zero-shot", r.qwen_prob))
-            out = pd.DataFrame(mrows, columns=["model", "trained on", "P(paraphrase)"])
-            out.insert(3, "says", out["P(paraphrase)"].map(says))
-            out.insert(4, "correct", ["✓" if (p > 0.5) == bool(r.label) else "✗" for p in out["P(paraphrase)"]])
-            out["P(paraphrase)"] = out["P(paraphrase)"].map(lambda v: f"{v:.2f}")
-            print(textwrap.indent(table(out), "   "))
-            k += 1
+    if all_pred and len(DATASETS) > 1:
+        gold = np.array(all_gold)
+        line = " | ".join(f"{name} {np.mean(np.array(p) == gold[:len(p)]):.2f}" for name, p in all_pred.items()
+                          if len(p) == len(gold))
+        print(f"\n accuracy over all {len(gold)} sampled pairs: {line}")
 
-    # ---- 1.3 hand-written probes ----
     section("1.3 hand-written probe pairs: one paraphrase and one of each kind of small meaning change")
-    hw = load_csv(QWEN_OLL / "qwen_handwritten_results.csv").drop_duplicates("category").reset_index(drop=True)
-    hw_pairs = list(zip(hw.sentence1.astype(str), hw.sentence2.astype(str)))
-    cols = {}
-    if "qqp" in baselines:
-        cols["TF-IDF (QQP)"] = baseline_prob(baselines["qqp"], hw.sentence1, hw.sentence2)
-    for key, label, *_ in HF_MODELS:
-        p = enc.predict(key, hw_pairs) if enc.enabled else None
-        if p is not None:
-            cols[f"{label} (QQP)"] = p
-    for j, (a, b_) in enumerate(hw_pairs):
-        print(f" {j + 1}. [{hw.category[j]}]  {a}  ||  {b_}")
-    probe = pd.DataFrame({"#": range(1, len(hw) + 1), "category": hw.category, "gold": hw.label.astype(int).map(says)})
-    for name, p in cols.items():
-        probe[name] = [f"{says(v)} {'✓' if (v > 0.5) == bool(g) else '✗'}" for v, g in zip(p, hw.label.astype(int))]
-    probe["Qwen2.5-7B"] = [f"{says(v)} {'✓' if v == g else '✗'}" for v, g in
-                           zip(hw.qwen_pred.astype(int), hw.label.astype(int))]
-    show(probe)
-
-    # ---- results (printed at the end) + checks against the saved result tables ----
-    ident = {}
-    main_tab = (pd.read_csv(COMPARISON / "comparison_main_table.csv")
-                if (COMPARISON / "comparison_main_table.csv").exists() else None)
-    ours, saved = [], []
-    for ds in DATASETS:
-        t, S = tables[ds]["test"], tables[ds]["seeds"]
-        y = t.label.values
-        ident[("Majority guess", ds)] = f"{(y == majority_label[ds]).mean():.3f}"
-        b = scores(y, (t.base_in_prob > 0.5).astype(int))
-        ident[("TF-IDF + LR", ds)] = f"{b['acc']:.3f}"
-        vals = {"TF-IDF + LR": b["acc"]}
-        for key, label in [("bert_in", "BERT-base"), ("deb_in", "DeBERTa-v3")]:
-            acc = seed_scores(S[key], y)["acc"]
-            ident[(label, ds)], vals[label] = fmt_ms(acc), np.mean(acc)
-        ident[("Qwen2.5-7B zero-shot", ds)] = f"{scores(y, t.qwen_pred)['acc']:.3f}"
-        if main_tab is not None:
-            setting = f"{NAME[ds]}→{NAME[ds]}"
-            for model, v in vals.items():
-                ref = main_tab[(main_tab.setting.str.replace(" ", "") == setting) &
-                               (main_tab.model.str.replace("DeBERTa-v3-base", "DeBERTa-v3") == model)]
-                if len(ref):
-                    ours.append(round(v, 3)); saved.append(first_number(ref.accuracy.iloc[0]))
-    if main_tab is not None:
-        check_line("in-domain accuracy (comparison_main_table.csv)", ours, saved)
-
-    ref_tab = (pd.read_csv(COMPARISON / "comparison_qqp_trained.csv")
-               if (COMPARISON / "comparison_qqp_trained.csv").exists() else None)
-    ours, saved = [], []
-    for ds in ["qqp", "paws", "mrpc"]:
-        t, S = tables[ds]["test"], tables[ds]["seeds"]
-        y = t.label.values
-        if ds == "paws":
-            ident[("Majority guess", "qqp→paws")] = f"{(y == majority_label['qqp']).mean():.3f}"
-            ident[("TF-IDF + LR", "qqp→paws")] = f"{scores(y, (t.base_qqp_prob > 0.5).astype(int))['acc']:.3f}"
-        for key, label in [("bert_qqp", "BERT-base"), ("deb_qqp", "DeBERTa-v3"), ("debias_qqp", "DeBERTa debiased")]:
-            s = seed_scores(S[key], y)
-            if ds == "paws":
-                ident[(label, "qqp→paws")] = fmt_ms(s["acc"])
-            if ds == "qqp" and key == "debias_qqp":
-                ident[(label, "qqp")] = fmt_ms(s["acc"])
-            if ref_tab is not None:
-                name = {"DeBERTa-v3": "DeBERTa-v3-base"}.get(label, label)
-                ref = ref_tab[(ref_tab.setting.str.replace(" ", "") == f"QQP→{NAME[ds]}") & (ref_tab.model == name)]
-                if len(ref):
-                    ours += [round(np.mean(s["acc"]), 3), round(np.mean(s["spec"]), 3)]
-                    saved += [first_number(ref.accuracy.iloc[0]), first_number(ref.specificity.iloc[0])]
-    if ref_tab is not None:
-        check_line("transfer from QQP (comparison_qqp_trained.csv)", ours, saved)
-
-    rows = []
-    for ds_tr, key_a, key_b in [(None, "bert", "deb"), ("qqp", "deb_qqp", "debias_qqp")]:
-        settings = ([(ds, f"{key_a}_in", f"{key_b}_in") for ds in DATASETS] + [("paws", "bert_qqp", "deb_qqp")]
-                    if ds_tr is None else [(ds, key_a, key_b) for ds in ["qqp", "paws", "mrpc"]])
-        for ds, a, b in settings:
-            y = tables[ds]["test"].label.values
-            pa = load_csv(_pred_file(a, ds)).prob.astype(float).values
-            pb = load_csv(_pred_file(b, ds)).prob.astype(float).values
-            only_a, only_b, _ = mcnemar(y, (pa > 0.5).astype(int), (pb > 0.5).astype(int))
-            src = "QQP" if a.endswith("qqp") else NAME[ds]
-            rows.append({"cmp": "BERT" if ds_tr is None else "deb", "setting": f"{src}→{NAME[ds]}", "a": only_a, "b": only_b})
-    mc = pd.DataFrame(rows)
-    ours, saved = [], []
-    for fname, cols_, cmp in [("comparison_mcnemar.csv", ("only BERT right", "only DeBERTa right"), "BERT"),
-                              ("comparison_mcnemar_debiased.csv", ("only standard right", "only debiased right"), "deb")]:
-        if (COMPARISON / fname).exists():
-            for _, r in pd.read_csv(COMPARISON / fname).iterrows():
-                m = mc[(mc.setting == r.setting.replace(" ", "")) & (mc.cmp == cmp)]
-                if len(m):
-                    ours += [m.a.iloc[0], m.b.iloc[0]]; saved += [r[cols_[0]], r[cols_[1]]]
-    if ours:
-        check_line("McNemar counts (comparison_mcnemar*.csv)", ours, saved, tol=0)
-    results["identification"] = ident
-    return tables
-
-
-def _pred_file(key, ds):
-    base = {"bert_in": BERT_PREDS / f"bert_{ds}_to_{ds}.csv", "deb_in": DEB_PREDS / f"deberta_{ds}_to_{ds}.csv",
-            "bert_qqp": BERT_PREDS / f"bert_qqp_to_{ds}.csv", "deb_qqp": DEB_PREDS / f"deberta_qqp_to_{ds}.csv",
-            "debias_qqp": DEBIAS_PREDS / f"deberta_debias_qqp_to_{ds}.csv"}
-    return base[key]
+    print(" models trained on QQP (the debiased DeBERTa was trained to rely less on word overlap)")
+    for j, (cat, a, b, _) in enumerate(PROBES, 1):
+        print(f" {j}. [{cat}]  {a}  ||  {b}")
+    pairs = [(a, b) for _, a, b, _ in PROBES]
+    gold = [g for *_, g in PROBES]
+    models = [("TF-IDF", "tfidf"), ("BERT", "bert_qqp"), ("DeBERTa", "deb_qqp"), ("debiased", "debias_qqp"),
+              ("Qwen2.5-7B", "qwen")]
+    preds = run_models("qqp", pairs, base, enc, llm, models)
+    tab = pd.DataFrame({"#": range(1, len(PROBES) + 1), "category": [c for c, *_ in PROBES],
+                        "gold": ["PARA" if g else "NOT" for g in gold]})
+    for name, p in preds.items():
+        if any(v is not None for v in p):
+            tab[name] = [cell(v, g, prob=False) for v, g in zip(p, gold)]
+    show(tab, indent="   ")
+    enc.release(keep=("deb_qqp", "debias_qqp"))
 
 
 # --------------------------------------------------------------------------------------------- STEP 2
-GEN = ROOT / "Paraphrase Generation" / "Task A_B" / "qwen_hf_generation"
-AB_EVAL = GEN / "taskAB_eval"
-PHI4 = ROOT / "Paraphrase Generation" / "LLM Judge Phi4" / "llm_judge_phi4"
-TASK_C = ROOT / "Paraphrase Generation" / "Task C_D" / "taskC"
-TASK_D = ROOT / "Paraphrase Generation" / "Task C_D" / "taskD"
-QWEN_ID, QWEN_REVISION = "Qwen/Qwen2.5-7B-Instruct", "a09a35458c702b33eeacc393d103063234e8bc28"
-DEB_JUDGES = [("deb_in", "DeBERTa (in-domain)"), ("deb_qqp", "DeBERTa (QQP)"), ("deb_debias", "DeBERTa debiased (QQP)")]
-HF_SEED = 45                      # the DeBERTa QQP and debiased models on Hugging Face are the seed-45 runs
-
-
-def read_num(path):
-    """Result table: text stays text ("NA" too), empty cells become NaN."""
-    return pd.read_csv(need(path), keep_default_na=False, na_values=[""])
-
-
-def bleu(hyp, ref):
-    try:
-        import sacrebleu
-        return sacrebleu.sentence_bleu(str(hyp), [str(ref)]).score
-    except ImportError:
-        return np.nan
-
-
-def rate_ms(df, cols, accept=True):
-    """Share of pairs judged paraphrase (or not) per seed column -> 'mean±sd' and the mean."""
-    r = [((df[c] > 0.5) if accept else (df[c] <= 0.5)).mean() for c in cols]
-    return f"{np.mean(r):.3f}±{np.std(r, ddof=1):.3f}", np.mean(r)
-
-
-def seed_cols(df, prefix):
-    return [f"{prefix}_s{s}" for s in SEEDS if f"{prefix}_s{s}" in df]
-
-
-def live_judges(enc, pairs):
-    """DeBERTa (QQP) and debiased DeBERTa from Hugging Face on the shown pairs, or None in --cached mode."""
-    if not enc.enabled or not pairs:
-        return None
-    out = {"deb_qqp": enc.predict("deb_qqp", pairs), "deb_debias": enc.predict("debias_qqp", pairs)}
-    return None if any(v is None for v in out.values()) else out
-
-
-def judge_block(rows, success_if_para=True):
-    """rows: (judge, P(para), source). Prints one small table per example."""
-    out = pd.DataFrame(rows, columns=["judge", "P(para)", "source"])
-    out.insert(2, "says", out["P(para)"].map(says))
-    mark = (out["P(para)"] > 0.5) if success_if_para else (out["P(para)"] <= 0.5)
-    out.insert(3, "Qwen success" if success_if_para else "not fooled", np.where(mark, "✓", "✗"))
-    out["P(para)"] = out["P(para)"].map(lambda v: f"{v:.2f}")
-    print(textwrap.indent(table(out.drop(columns="source")), "   "))
-
-
-def deb_rows(r, live, k, prefix=""):
-    """Judge rows for one pair: DeBERTa QQP + debiased (live from HF, or the saved seed-45 value = same model)."""
+def judge_table(pairs, labels, enc, llm, success_if_para=True):
+    """Judges (DeBERTa, debiased DeBERTa, Qwen) run now on each (s1, s2) pair; one row per judge and pair."""
+    deb = enc.predict("deb_qqp", pairs)
+    dbs = enc.predict("debias_qqp", pairs)
+    qw = llm.judge(pairs)
     rows = []
-    for key, name in [("deb_qqp", "DeBERTa (QQP)"), ("deb_debias", "DeBERTa debiased (QQP)")]:
-        if live is not None:
-            rows.append((name, live[key][k], "live (HF)"))
-        else:
-            rows.append((name, r[f"{prefix}{key}_s{HF_SEED}"], f"saved s{HF_SEED} (= HF model)"))
-    return rows
+    for k, lab in enumerate(labels):
+        for judge, p, prob in [("DeBERTa (QQP)", deb[k], True), ("DeBERTa debiased (QQP)", dbs[k], True),
+                               ("Qwen (as judge)", qw[k], llm.prob)]:
+            if p is None:
+                continue
+            ok = (p > 0.5) if success_if_para else (p <= 0.5)
+            rows.append({"judge": f"{judge}{lab}", "P(para)": f"{p:.2f}" if prob else "-", "says": says(p),
+                         "Qwen success" if success_if_para else "not fooled": "✓" if ok else "✗"})
+    if rows:
+        show(pd.DataFrame(rows), indent="   ")
+    else:
+        print("   (no judge could run)")
 
 
-def short(df, cols, lo=50, hi=230):
-    n = sum(df[c].astype(str).str.len() for c in cols)
-    return df[(n > lo) & (n < hi)].assign(_len=n).sort_values("_len")
+def paraphrase(llm, sentence, ds, system=None):
+    """Task A generation: prompt v3 with the question/statement rule, up to 3 tries (as in the project)."""
+    system = system or PARA_SYSTEM + TYPE_RULE["question" if source_is_question(ds, sentence) else "statement"]
+    gen, tries = None, 0
+    for attempt in range(3):
+        tries += 1
+        gen = llm.chat(system, sentence, attempt)
+        if gen is None:
+            return None, tries
+        bad_type = source_is_question(ds, sentence) != unwrap(gen).endswith("?")
+        if not CJK.search(gen) and not bad_type:
+            break
+    return gen, tries
 
 
-# ---- Task A / B data ---------------------------------------------------------------------------------
-def load_task_ab():
-    text = read_num(AB_EVAL / "taskAB_text_scores.csv")
-    deb = read_num(AB_EVAL / "taskAB_deberta_scores.csv")
-    qj = read_num(AB_EVAL / "taskAB_qwen_judge.csv")
-    phi = read_num(PHI4 / "phi4_taskAB.csv")
-    key = ["dataset", "idx"]
-    S = (text.merge(deb.drop(columns="label"), on=key, validate="1:1")
-             .merge(qj.drop(columns="label"), on=key, validate="1:1")
-             .merge(phi.drop(columns="label"), on=key, validate="1:1"))
-    S["label"] = S.label.astype(int)
-    return S
+def near_miss(llm, src, edit, ds):
+    """Task D generation: one meaning-changing edit; up to 3 tries until the project filter keeps it."""
+    g, problems = None, []
+    for attempt in range(3):
+        out = llm.chat(D_PROMPTS[edit], src, attempt)
+        if out is None:
+            return None, [], attempt + 1
+        g = normalise(out, ds) if ds else out.strip()
+        problems = taskD_problems(src, g, edit)
+        if not problems:
+            return g, problems, attempt + 1
+    return g, problems, 3
 
 
-def gen_row(task, asked, df, pre, success, hand=None):
-    """One row of the final generation table: share of pairs each judge counts as a success."""
-    ok = (lambda p: p > 0.5) if success == "PARA" else (lambda p: p <= 0.5)
-    row = {"task": task, "Qwen was asked to": asked, "pairs": f"{len(df):,}", "success": success}
-    for key, name in [("deb_qqp", "DeBERTa"), ("deb_debias", "debiased")]:
-        row[name] = f"{rate_ms(df, seed_cols(df, pre + key), accept=(success == 'PARA'))[1]:.3f}"
-    row["Qwen"] = f"{ok(df[pre + 'qwen_prob']).mean():.3f}"
-    row["Phi-4"] = f"{ok(df[pre + 'phi4_prob']).mean():.3f}"
-    row["hand"] = f"{hand.mean():.3f}" if hand is not None else "-"
-    return row
-
-
-def step_generation(args, enc, results):
-    banner("STEP 2  PARAPHRASE GENERATION (Qwen2.5-7B-Instruct)")
-    S = load_task_ab()
-    flags = read_num(AB_EVAL / "taskA_all_with_flags.csv")
-    phi_all = read_num(PHI4 / "phi4_scores.csv")
-    per_ds = max(1, args.n)
-    gen = []                                           # rows of the final generation table
-
-    # =========================== Task A
-    section("2.1 Task A: Qwen paraphrases sentence1 of every test row")
-    fcols = ["bad_input", "empty", "copy", "extra_text", "type_changed", "length_change"]
-    for c in fcols + ["keep"]:
-        flags[c] = flags[c].astype(str).str.lower().eq("true")
-    kept = flags.groupby("dataset").keep.sum().reindex(DATASETS)
-    ref = AB_EVAL / "taskA_filter_summary.csv"
-    if ref.exists():
-        check_line("Task A filter (taskA_filter_summary.csv)", kept.values,
-                   read_num(ref).set_index("dataset").kept.reindex(DATASETS).values, tol=0)
-    print(wrap(" ", f"Qwen wrote one paraphrase for each of the {len(flags):,} test sentences. A filter removed "
-               f"{(~flags.keep).sum()} unusable outputs (copies, question/statement flips, length changes, extra text), "
-               f"leaving {flags.keep.sum():,}."))
-
-    # examples: hand-checked pairs, one each for QQP and PAWS
-    hand = read_num(AB_EVAL / "taskA_handcheck.csv")
-    hand = hand[hand.same_meaning.astype(str).str.strip().isin(["0", "1"])].astype({"same_meaning": int})
-    hk = hand[["dataset", "idx", "same_meaning"]].merge(S, on=["dataset", "idx"])
-    ex = [short(hk[(hk.dataset == ds) & (hk.same_meaning == 1)], ["source", "gen_clean"]).head(per_ds)
-          for ds in ("qqp", "paws")]
-    ex = pd.concat(ex, ignore_index=True)
-    live = live_judges(enc, list(zip(ex.source.astype(str), ex.gen_clean.astype(str))))
-    live_vs_saved = []
-    for k, r in ex.iterrows():
-        b = bleu(r.gen_clean, r.source)
-        print(f"\n ── Task A | {NAME.get(r.dataset, r.dataset)} test pair {r.idx} | hand check: "
-              f"{'meaning kept' if r.same_meaning else 'meaning NOT kept'}")
-        print(wrap(" SOURCE: ", r.source))
-        print(wrap(" QWEN:   ", r.gen_clean))
-        print(f"   word overlap {jaccard(r.source, r.gen_clean):.2f} | BLEU vs source {r.bleu if np.isnan(b) else b:.1f}"
-              f" | BERTScore {r.bertscore_f1:.3f}")
-        rows = deb_rows(r, live, k)
-        rows += [("DeBERTa (in-domain)", r.deb_in_prob, "saved, 5-seed avg"),
-                 ("Qwen (judging itself)", r.qwen_prob, "saved"), ("Phi-4", r.phi4_prob, "saved")]
-        judge_block(rows)
-        if live is not None:
-            live_vs_saved += [abs(live["deb_qqp"][k] - r[f"deb_qqp_s{HF_SEED}"]),
-                              abs(live["deb_debias"][k] - r[f"deb_debias_s{HF_SEED}"])]
-
-    rej = flags[~flags.keep]
-    print("\n examples removed by the filter:")
-    for flag in ["copy", "type_changed", "length_change", "extra_text"][:max(2, per_ds + 1)]:
-        cand = short(rej[rej[flag]], ["source", "gen"], lo=20, hi=400)
-        if len(cand):
-            r = cand.iloc[0]
-            print(f"\n ── removed: {flag} | {NAME.get(r.dataset, r.dataset)} test pair {r.idx}")
-            print(wrap(" SOURCE: ", r.source))
-            print(wrap(" QWEN:   ", str(r.gen)[:300]))
-
-    ours = [rate_ms(S if g == "all" else S[S.dataset == g], seed_cols(S, pre))[1]
-            for g in DATASETS + ["all"] for pre, _ in DEB_JUDGES]
-    ref = AB_EVAL / "taskA_acceptance.csv"
-    if ref.exists():
-        r = read_num(ref)
-        check_line("Task A acceptance (taskA_acceptance.csv)", np.round(ours, 3),
-                   [first_number(v) for v in r[[n for _, n in DEB_JUDGES]].values.ravel()])
-    tm = S.groupby("dataset")[["overlap", "bleu", "bertscore_f1"]].mean().reindex(DATASETS)
-    tm.loc["all"] = S[["overlap", "bleu", "bertscore_f1"]].mean()
-    ref = AB_EVAL / "taskA_text_metrics.csv"
-    if ref.exists():
-        r = pd.read_csv(ref, index_col=0)
-        check_line("Task A text metrics (taskA_text_metrics.csv)", tm.round(3).values.ravel(),
-                   r[["overlap", "bleu", "bertscore_f1"]].values.ravel())
-    gen.append(gen_row("A", "paraphrase a test sentence", S, "", "PARA", hk.same_meaning))
-    results["hand_n"] = [len(hk)]
-
-    # =========================== Task B
-    section("2.2 Task B: human paraphrase vs Qwen paraphrase of the same sentence (label-1 rows)")
-    B = S[S.label == 1].copy()
-    ex = []
-    for ds in DATASETS:       # sources where the Qwen judge accepts Qwen's rewrite but rejects the human one
-        part = B[(B.dataset == ds) & (B.qwen_prob > 0.5) & (B.ref_qwen_prob < 0.5)]
-        ex.append(short(part, ["source", "reference", "gen_clean"], lo=60, hi=330).head(per_ds))
-    ex = pd.concat(ex, ignore_index=True)
-    pairs = [p for _, r in ex.iterrows() for p in [(str(r.source), str(r.reference)), (str(r.source), str(r.gen_clean))]]
-    live = live_judges(enc, pairs)
-    for k, r in ex.iterrows():
-        gb, hb, gr = bleu(r.gen_clean, r.source), bleu(r.reference, r.source), bleu(r.gen_clean, r.reference)
-        print(f"\n ── Task B | {NAME.get(r.dataset, r.dataset)} test pair {r.idx}")
-        print(wrap(" SOURCE: ", r.source))
-        print(wrap(" HUMAN:  ", r.reference))
-        print(wrap(" QWEN:   ", r.gen_clean))
-        if np.isnan(gb):                                    # sacrebleu not installed: saved values
-            hb, gb, ib = r.ref_bleu, r.bleu, r.ibleu
-        else:
-            ib = 0.8 * gr - 0.2 * gb
-        print(f"   BLEU vs source: human {hb:.1f} | Qwen {gb:.1f} | iBLEU (Qwen) {ib:.1f}")
-        rows = []
-        for who, pre, j in [("human", "ref_", 2 * k), ("Qwen", "", 2 * k + 1)]:
-            lv = None if live is None else {key: v[j:j + 1] for key, v in live.items()}
-            for name, p, src in deb_rows(r, lv, 0, prefix=pre):
-                rows.append((f"{name} on {who}", p, src))
-            rows += [(f"Qwen judge on {who}", r[f"{pre}qwen_prob"], "saved"),
-                     (f"Phi-4 on {who}", r[f"{pre}phi4_prob"], "saved")]
-        judge_block(rows)
-        if live is not None:
-            live_vs_saved += [abs(live["deb_qqp"][2 * k] - r[f"ref_deb_qqp_s{HF_SEED}"]),
-                              abs(live["deb_qqp"][2 * k + 1] - r[f"deb_qqp_s{HF_SEED}"])]
-
-    rows = []
-    for col in [f"{p}_prob" for p, _ in DEB_JUDGES]:
-        h, q = (B[f"ref_{col}"] > 0.5).values, (B[col] > 0.5).values
-        rows += [int((h & ~q).sum()), int((~h & q).sum())]
-    ref = AB_EVAL / "taskB_mcnemar.csv"
-    if ref.exists():
-        r = read_num(ref)
-        check_line("Task B McNemar counts (taskB_mcnemar.csv)", rows,
-                   r[["only human accepted", "only Qwen accepted"]].values[:3].ravel(), tol=0)
-    cols = ["bleu", "ref_bleu", "bertscore_f1", "ref_bertscore_f1", "ibleu"]
-    tb = B.groupby("dataset")[cols].mean().reindex(DATASETS)
-    tb.loc["all"] = B[cols].mean()
-    ref = AB_EVAL / "taskB_text_metrics.csv"
-    if ref.exists():
-        r = pd.read_csv(ref, index_col=0)
-        check_line("Task B text metrics (taskB_text_metrics.csv)", tb.round(3).values.ravel(), r[cols].values.ravel())
-    gen.append(gen_row("B", "paraphrase (a human did too)", B, "", "PARA"))
-    gen.append(gen_row("B", "  the human paraphrase", B, "ref_", "PARA"))
-
-    # =========================== Task C
-    section("2.3 Task C: Qwen writes new sentences, then paraphrases them")
-    C = read_num(TASK_C / "taskC_scores.csv").reset_index(drop=True)
-    C["idx"] = np.arange(len(C))
-    C = C.merge(phi_all[(phi_all.task == "C")][["idx", "phi4_prob"]].astype({"idx": int}), on="idx", how="left")
-    n_raw = len(read_num(TASK_C / "taskC_sources_raw.csv")) if (TASK_C / "taskC_sources_raw.csv").exists() else None
-    n_src = len(read_num(TASK_C / "taskC_sources.csv")) if (TASK_C / "taskC_sources.csv").exists() else None
-    print(f" sources written {n_raw} -> after near-duplicate check against MRPC/QQP/PAWS {n_src} -> kept pairs {len(C)}")
-    hc = read_num(TASK_C / "taskC_handcheck.csv")
-    hc = hc[hc.same_meaning.astype(str).str.strip().isin(["0", "1"])].astype({"same_meaning": int})
-    hc = hc[["source", "paraphrase", "same_meaning"]].merge(C, on=["source", "paraphrase"], how="inner")
-    ex = pd.concat([short(hc[(hc["style"] == st) & (hc.same_meaning == 1)], ["source", "paraphrase"], hi=300).head(per_ds)
-                    for st in ["encyclopedia", "news", "question"]], ignore_index=True)
-    live = live_judges(enc, list(zip(ex.source.astype(str), ex.paraphrase.astype(str))))
-    for k, r in ex.iterrows():
-        print(f"\n ── Task C | style {r['style']} | topic {r.topic} | hand check: meaning kept")
-        print(wrap(" SOURCE (written by Qwen): ", r.source))
-        print(wrap(" PARAPHRASE (Qwen):        ", r.paraphrase))
-        print(f"   word overlap {r.overlap:.2f} | BLEU {r.bleu:.1f} | BERTScore {r.bertscore_f1:.3f} | "
-              f"closest dataset sentence similarity {r.max_sim_to_data}")
-        rows = deb_rows(r, live, k)
-        rows += [("Qwen (judging itself)", r.qwen_prob, "saved"), ("Phi-4", r.phi4_prob, "saved")]
-        judge_block(rows)
-        if live is not None:
-            live_vs_saved += [abs(live["deb_qqp"][k] - r[f"deb_qqp_s{HF_SEED}"]),
-                              abs(live["deb_debias"][k] - r[f"deb_debias_s{HF_SEED}"])]
-    ours = [rate_ms(C if st == "all" else C[C["style"] == st], seed_cols(C, pre))[1]
-            for st in ["encyclopedia", "news", "question", "all"] for pre in ["deb_mrpc", "deb_qqp", "deb_paws", "deb_debias"]]
-    ref = TASK_C / "taskC_acceptance.csv"
-    if ref.exists():
-        r = read_num(ref)
-        check_line("Task C acceptance (taskC_acceptance.csv)", np.round(ours, 3),
-                   [first_number(v) for v in r[["DeBERTa (MRPC)", "DeBERTa (QQP)", "DeBERTa (PAWS)",
-                                                "DeBERTa debiased (QQP)"]].values.ravel()])
-    gen.append(gen_row("C", "paraphrase its own sentence", C, "", "PARA", hc.same_meaning))
-    results["hand_n"].append(len(hc))
-
-    # =========================== Task D
-    section("2.4 Task D: Qwen makes one small edit that changes the meaning (near-misses, gold = NOT paraphrase)")
-    D = read_num(TASK_D / "taskD_scores.csv")
-    D["idx"] = D.idx.astype(int)
-    if not D.dataset.isin(DATASETS).all():
-        print(f"  note: taskD_scores.csv has {(~D.dataset.isin(DATASETS)).sum()} row(s) with dataset "
-              f"{sorted(D.dataset[~D.dataset.isin(DATASETS)].astype(str).unique())}")
-    pd_ = phi_all[phi_all.task == "D"].astype({"idx": int})
-    D = (D.merge(pd_[pd_.pair_type == "near_miss"][["dataset", "idx", "phi4_prob"]], on=["dataset", "idx"], how="left")
-          .merge(pd_[pd_.pair_type == "human"][["dataset", "idx", "phi4_prob"]].rename(columns={"phi4_prob": "ref_phi4_prob"}),
-                 on=["dataset", "idx"], how="left"))
-    n_gen = len(read_num(TASK_D / "taskD_generated.csv")) if (TASK_D / "taskD_generated.csv").exists() else None
-    print(f" near-misses generated {n_gen} -> kept after two filter passes {len(D)} | "
-          + " | ".join(f"{e} {n}" for e, n in D.edit_type.value_counts().items()))
-    hd = read_num(TASK_D / "taskD_handcheck.csv")
-    hd = hd[hd.meaning_changed.astype(str).str.strip().isin(["0", "1"])].astype({"meaning_changed": int, "idx": int})
-    hd = hd[["dataset", "idx", "meaning_changed"]].merge(D, on=["dataset", "idx"])
-    # examples, picked with plain Python over records (one per edit type):
-    # hand-checked near-misses first, any near-miss of that type as fallback; shortest readable pair wins
-    def pair_len(r):
-        return len(r["source"]) + len(r["near_miss_clean"])
-
-    ex_rows = []
-    for e in ["negation", "number", "swap"]:
-        for pool, note in [(hd[(hd.edit_type == e) & (hd.meaning_changed == 1)], "hand check: meaning changed"),
-                           (D[D.edit_type == e], "not in the hand-check sample")]:
-            recs = [r for r in pool.to_dict("records")
-                    if r.get("dataset") in DATASETS and isinstance(r.get("source"), str)
-                    and isinstance(r.get("near_miss_clean"), str) and 50 < pair_len(r) < 260]
-            fooled = [r for r in recs if r[f"deb_qqp_s{HF_SEED}"] > 0.5 and r[f"deb_debias_s{HF_SEED}"] <= 0.5]
-            chosen = sorted(fooled or recs, key=pair_len)[:per_ds]
-            if chosen:
-                ex_rows += [{**r, "hand_note": note} for r in chosen]
-                break
-    ex = pd.DataFrame(ex_rows)
-    live = live_judges(enc, list(zip(ex.source.astype(str), ex.near_miss_clean.astype(str))))
-    for k, r in ex.iterrows():
-        print(f"\n ── Task D | edit: {r.edit_type} | {NAME.get(r.dataset, r.dataset)} test pair {r.idx} | {r.hand_note}")
-        print(wrap(" SOURCE:     ", r.source))
-        print(wrap(" NEAR-MISS:  ", r.near_miss_clean))
-        print(wrap(" HUMAN PARA: ", r.sentence2))
-        print(f"   word overlap {r.overlap:.2f} | BLEU vs source {r.bleu:.1f} (copies almost everything, meaning differs)")
-        rows = deb_rows(r, live, k)
-        rows += [("DeBERTa (in-domain)", r.deb_in_prob, "saved, 5-seed avg"), ("Qwen", r.qwen_prob, "saved"),
-                 ("Phi-4", r.phi4_prob, "saved")]
-        judge_block(rows, success_if_para=False)
-        if live is not None:
-            live_vs_saved += [abs(live["deb_qqp"][k] - r[f"deb_qqp_s{HF_SEED}"]),
-                              abs(live["deb_debias"][k] - r[f"deb_debias_s{HF_SEED}"])]
-
-    ours = [rate_ms(D[D.edit_type == e], seed_cols(D, pre))[1] for e in ["negation", "number", "swap"] for pre, _ in DEB_JUDGES]
-    ref = TASK_D / "taskD_fool_rate_by_edit.csv"
-    if ref.exists():
-        r = read_num(ref)
-        check_line("Task D fool rates (taskD_fool_rate_by_edit.csv)", np.round(ours, 3),
-                   [first_number(v) for v in r[[n for _, n in DEB_JUDGES]].values.ravel()])
-    gen.append(gen_row("D", "change the meaning (1 edit)", D, "", "NOT", hd.meaning_changed))
-    results["hand_n"].append(len(hd))
-
-    # =========================== Phi-4 summary
-    ident = phi_all[phi_all.task == "ident"].astype({"idx": int})
-    acc = [scores(ident[ident.dataset == ds].sort_values("idx").label.astype(int).values,
-                  (ident[ident.dataset == ds].sort_values("idx").phi4_prob > 0.5).astype(int))["acc"] for ds in DATASETS]
-    ref = PHI4 / "phi4_validation.csv"
-    if ref.exists():
-        check_line("Phi-4 on labelled test pairs (phi4_validation.csv)", np.round(acc, 3),
-                   read_num(ref)["Phi-4 acc"].values[:3])
-    ref = PHI4 / "final_summary_phi4_all_tasks.csv"
-    if ref.exists():
-        mine = [100 * (S.phi4_prob > 0.5).mean(), 100 * (B.phi4_prob > 0.5).mean(),
-                100 * (C.phi4_prob > 0.5).mean(), 100 * (D.phi4_prob <= 0.5).mean()]
-        saved = [float(str(v).rstrip("%")) for v in read_num(ref)["Phi-4: Qwen success"]]
-        check_line("Phi-4 grades for Tasks A-D (final_summary_phi4_all_tasks.csv)", np.round(mine, 1), saved, tol=0.05)
-    if live_vs_saved:
-        check_line(f"live Hugging Face judges = saved seed-{HF_SEED} scores (pairs shown above)",
-                   live_vs_saved, np.zeros(len(live_vs_saved)), tol=0.01)
-    results["generation"] = gen
-
-    # =========================== optional live generation
-    if args.live_qwen:
-        section("2.5 live Qwen generation")
-        live_qwen(args, S)
-
-
-# ---- optional: Qwen writes new paraphrases now (GPU) -----------------------------------------------------
-QUESTION_START = re.compile(r"^(what|how|why|who|whom|whose|when|where|which|is|are|was|were|am|can|could|"
-                            r"do|does|did|should|would|will|shall|may|might|has|have|had)\b", re.I)
-
-
-def source_is_question(dataset, text):
-    # same rule as the generation notebook (v3)
-    t = str(text).strip().replace('""', '"').strip('"').strip("'").strip()
-    if dataset == "qqp":
-        return ("?" in t) or (bool(QUESTION_START.match(t)) and not t.endswith("."))
-    return t.endswith("?")
-
-
-def live_qwen(args, S):
-    if not args.live_qwen:
-        print("  skipped (add --live-qwen to generate with Qwen2.5-7B now; needs a GPU with 16 GB or more)")
+def step_generation(args, enc, llm):
+    banner("STEP 2  PARAPHRASE GENERATION (Qwen2.5-7B-Instruct writes; judges run now)")
+    if not llm.backend:
+        print(f"\n  Step 2 needs Qwen to generate text. {llm.status}")
         return
-    try:
-        import torch
-        from transformers import AutoTokenizer, AutoModelForCausalLM
-    except ImportError:
-        print("  skipped: torch/transformers not installed"); return
-    if not torch.cuda.is_available():
-        print("  skipped: no GPU found"); return
-    import json
-    meta = json.load(open(need(GEN / "taskA_v3" / "metadata.json")))
-    print(f"  loading {QWEN_ID} (~15 GB download on first run) ...")
-    tok = AutoTokenizer.from_pretrained(QWEN_ID, revision=QWEN_REVISION, padding_side="left")
-    model = AutoModelForCausalLM.from_pretrained(QWEN_ID, revision=QWEN_REVISION, torch_dtype=torch.bfloat16,
-                                                 device_map="cuda").eval()
-    rows = pd.concat([short(S[S.dataset == ds], ["source"], lo=40, hi=160).head(1) for ds in DATASETS])
-    prompts = []
-    for _, r in rows.iterrows():
-        system = meta["base_prompt"] + meta["type_rules"]["question" if source_is_question(r.dataset, r.source) else "statement"]
-        prompts.append(tok.apply_chat_template([{"role": "system", "content": system}, {"role": "user", "content": r.source}],
-                                               tokenize=False, add_generation_prompt=True))
-    enc_ = tok(prompts, return_tensors="pt", padding=True).to("cuda")
-    torch.manual_seed(42)
-    with torch.no_grad():
-        out = model.generate(**enc_, do_sample=True, pad_token_id=tok.pad_token_id, **meta["gen_config"])
-    gens = tok.batch_decode(out[:, enc_.input_ids.shape[1]:], skip_special_tokens=True)
-    for (_, r), g in zip(rows.iterrows(), gens):
-        print(f"\n ── {NAME.get(r.dataset, r.dataset)} test pair {r.idx}")
-        print(wrap(" SOURCE:        ", r.source))
-        print(wrap(" QWEN (live):   ", g.strip()))
-        print(wrap(" QWEN (saved):  ", r.gen_clean))
+    tests = {ds: load_test(ds) for ds in DATASETS}
+
+    # ---- 2.1 Task A / 2.2 Task B: paraphrase label-1 test sentences, so the human paraphrase can be compared too
+    section("2.1 Task A: Qwen paraphrases a test sentence (one per dataset)")
+    done = []
+    for k, ds in enumerate(DATASETS):
+        r = sample_rows(tests[ds], 1, args.seed + 10 + k, label=1).iloc[0]
+        src = str(r.sentence1)
+        gen, tries = paraphrase(llm, src, ds)
+        if gen is None:
+            return
+        g = normalise(gen, ds)
+        problems = taskA_problems(src, g)
+        print(f"\n ── Task A | {NAME[ds]} test row {r.name}")
+        print(wrap(" SOURCE: ", src))
+        print(wrap(" QWEN:   ", g))
+        print(f"   word overlap {jaccard(src, g):.2f} | BLEU vs source {bleu(g, src):.1f} | tries {tries} | "
+              f"project filter: {'kept' if not problems else 'removed (' + ', '.join(problems) + ')'}")
+        judge_table([(src, g)], [""], enc, llm)
+        done.append((ds, r, g))
+
+    section("2.2 Task B: the human paraphrase (sentence2) of the same rows vs Qwen's paraphrase")
+    for ds, r, g in done:
+        src, human = str(r.sentence1), str(r.sentence2)
+        print(f"\n ── Task B | {NAME[ds]} test row {r.name}")
+        print(wrap(" SOURCE: ", src))
+        print(wrap(" HUMAN:  ", human))
+        print(wrap(" QWEN:   ", g))
+        b_h, b_q, b_qh = bleu(human, src), bleu(g, src), bleu(g, human)
+        print(f"   BLEU vs source: human {b_h:.1f} | Qwen {b_q:.1f} | iBLEU (Qwen) {0.8 * b_qh - 0.2 * b_q:.1f}")
+        judge_table([(src, human), (src, g)], [" on human", " on Qwen"], enc, llm)
+
+    # ---- 2.3 Task C: new sentence, then its paraphrase
+    section("2.3 Task C: Qwen writes a new sentence, then paraphrases it")
+    rng = np.random.default_rng(args.seed)
+    style = list(C_STYLES)[int(rng.integers(len(C_STYLES)))]
+    topic = C_TOPICS[int(rng.integers(len(C_TOPICS)))]
+    src = llm.chat(C_STYLES[style] + C_SUFFIX, f"Topic: {topic}")
+    if src is None:
+        return
+    src = unwrap(src)
+    gen = llm.chat(C_PARAPHRASE, src)
+    if gen is None:
+        return
+    print(f"\n ── Task C | style {style} | topic {topic}")
+    print(wrap(" SOURCE (written by Qwen): ", src))
+    print(wrap(" PARAPHRASE (Qwen):        ", gen))
+    print(f"   word overlap {jaccard(src, gen):.2f} | BLEU {bleu(gen, src):.1f}")
+    judge_table([(src, gen)], [""], enc, llm)
+
+    # ---- 2.4 Task D: one small edit that changes the meaning
+    section("2.4 Task D: Qwen makes one small edit that changes the meaning (gold = NOT paraphrase)")
+    print(" the judges should say NOT; a judge that says PARA was fooled")
+    for k, edit in enumerate(["number", "negation", "swap"]):
+        ds = DATASETS[k]
+        t = tests[ds]
+        cand = t[t.sentence1.str.len().between(30, 200)]
+        if edit == "number":
+            cand = cand[cand.sentence1.str.contains(r"\d")]
+        r = cand.loc[np.random.default_rng(args.seed + 20 + k).choice(cand.index)]
+        src = str(r.sentence1)
+        g, problems, tries = near_miss(llm, src, edit, ds)
+        if g is None:
+            return
+        print(f"\n ── Task D | edit: {edit} | {NAME[ds]} test row {r.name}")
+        print(wrap(" SOURCE:    ", src))
+        print(wrap(" NEAR-MISS: ", g))
+        print(f"   word overlap {jaccard(src, g):.2f} | BLEU vs source {bleu(g, src):.1f} | tries {tries} | "
+              f"project filter: {'kept' if not problems else 'removed (' + ', '.join(problems) + ')'}")
+        if problems:
+            print("   (removed by the filter, so not judged)")
+            continue
+        judge_table([(src, g)], [""], enc, llm, success_if_para=False)
+
+
+# --------------------------------------------------------------------------------------------- your own input
+def custom_pair(args, base, enc, llm):
+    banner("YOUR PAIR: every model runs on it now")
+    print(wrap(" s1: ", args.s1))
+    print(wrap(" s2: ", args.s2))
+    pair = [(args.s1, args.s2)]
+    rows = []
+    for ds in DATASETS:
+        rows.append(("TF-IDF + LR", NAME[ds], base.predict(ds, pair)[0], True))
+        rows.append(("BERT-base", NAME[ds], enc.predict(f"bert_{ds}", pair)[0], True))
+        rows.append(("DeBERTa-v3", NAME[ds], enc.predict(f"deb_{ds}", pair)[0], True))
+        enc.release()
+    rows.append(("DeBERTa debiased", "QQP", enc.predict("debias_qqp", pair)[0], True))
+    rows.append(("Qwen2.5-7B", "zero-shot", llm.judge(pair)[0], llm.prob))
+    tab = pd.DataFrame([{"model": m, "trained on": d, "P(paraphrase)": f"{p:.2f}" if (p is not None and pr) else "-",
+                         "says": says(p)} for m, d, p, pr in rows if p is not None])
+    show(tab, indent="   ")
+
+
+def custom_sentence(args, enc, llm):
+    banner("YOUR SENTENCE: Qwen paraphrases it and makes meaning-changing edits now")
+    if not llm.backend:
+        print(f"\n  This needs Qwen. {llm.status}")
+        return
+    src = args.sentence
+    gen, tries = paraphrase(llm, src, "qqp")
+    if gen is None:
+        return
+    print()
+    print(wrap(" SOURCE:     ", src))
+    print(wrap(" PARAPHRASE: ", gen))
+    problems = taskA_problems(src, gen)
+    print(f"   word overlap {jaccard(src, gen):.2f} | BLEU vs source {bleu(gen, src):.1f} | "
+          f"project filter: {'kept' if not problems else 'removed (' + ', '.join(problems) + ')'}")
+    judge_table([(src, gen)], [""], enc, llm)
+    for edit in ["number", "negation", "swap"]:
+        out, problems, tries = near_miss(llm, src, edit, None)
+        if out is None:
+            return
+        print(f"\n ── edit: {edit}")
+        print(wrap(" NEAR-MISS:  ", out))
+        print(f"   tries {tries} | project filter: {'kept' if not problems else 'removed (' + ', '.join(problems) + ')'}")
+        if problems:
+            print("   (removed by the filter, so not judged)")
+        else:
+            judge_table([(src, out)], [""], enc, llm, success_if_para=False)
 
 
 # --------------------------------------------------------------------------------------------- main
 def main():
-    ap = argparse.ArgumentParser(description="CS6120 paraphrase project demo")
+    ap = argparse.ArgumentParser(description="CS6120 paraphrase identification and generation demo "
+                                             "(all models run now on a sample of the test set)")
     ap.add_argument("--step", choices=["identify", "generate", "all"], default="all")
-    ap.add_argument("--n", type=int, default=1, help="examples per dataset / task (default 1)")
-    ap.add_argument("--cached", action="store_true", help="skip the models: use saved predictions only (~10 s)")
-    ap.add_argument("--live-qwen", action="store_true", help="also generate with Qwen2.5-7B now (GPU, ~15 GB)")
+    ap.add_argument("--n", type=int, default=4, help="test pairs per dataset in Step 1 (default 4, at most 30)")
+    ap.add_argument("--seed", type=int, default=0, help="random seed for choosing test rows (default 0)")
+    ap.add_argument("--llm", choices=["auto", "hf", "ollama", "none"], default="auto",
+                    help="how to run Qwen2.5-7B: auto = Hugging Face on a GPU, otherwise Ollama")
+    ap.add_argument("--s1", help="your own sentence 1 (use with --s2)")
+    ap.add_argument("--s2", help="your own sentence 2 (use with --s1)")
+    ap.add_argument("--sentence", help="your own sentence for Qwen to paraphrase and edit")
+    ap.add_argument("--no-install", action="store_true",
+                    help="run with this Python as it is (no check, no private environment)")
     args = ap.parse_args()
+    if bool(args.s1) != bool(args.s2):
+        ap.error("--s1 and --s2 go together")
 
-    need(SPLITS / "mrpc_test.csv")
     start = time.time()
-    banner("CS6120 Paraphrase Identification and Generation | demo", first=True)
-    import platform
-    import sklearn
-    print(f" python {platform.python_version()} | pandas {pd.__version__} | scikit-learn {sklearn.__version__}"
-          f" | mode: {'saved predictions (--cached)' if args.cached else 'live models, fallback to saved predictions'}")
-    enc = Encoders(enabled=not args.cached)
+    try:
+        import sklearn
+        import scipy  # noqa: F401
+        sk = sklearn.__version__
+    except Exception as e:                                   # show the real error (missing, or incompatible versions)
+        sys.exit(f"demo.py could not import scikit-learn/scipy: {type(e).__name__}: {e}\n"
+                 f"Python used: {sys.executable}\n"
+                 f"Fix: {sys.executable} -m pip install --upgrade -r requirements.txt")
+    banner("CS6120 Paraphrase Identification and Generation | Team 100", first=True)
+    print(f" python {sys.version.split()[0]} | pandas {pd.__version__} | scikit-learn {sk}")
+    guard_torchvision()
+    base, enc, llm = Baseline(), Encoders(), LLM(args.llm)
+    print(f" {base.status}\n {enc.status}\n {llm.status}")
 
-    results = {}
-    if args.step in ("identify", "all"):
-        step_identification(args, enc, results)
-    if args.step in ("generate", "all"):
-        step_generation(args, enc, results)
+    if args.s1:
+        custom_pair(args, base, enc, llm)
+    elif args.sentence:
+        custom_sentence(args, enc, llm)
+    else:
+        if args.step in ("identify", "all"):
+            step_identification(args, base, enc, llm)
+        if args.step in ("generate", "all"):
+            step_generation(args, enc, llm)
 
-    failed = [c for c in CHECKS if not c[2]]
-    print(f"\n checks: {len(CHECKS) - len(failed)} of {len(CHECKS)} recomputed results match the saved result files "
-          f"{'✓' if not failed else '✗'}")
-    for name, diff, _ in failed:
-        print(f"   ✗ {name}: max difference {diff:.4f}")
-    print(f" fine-tuned encoders: {enc.status}")
+    ran = [f"TF-IDF + LR {'yes' if base.models else 'NO'}",
+           f"BERT/DeBERTa {'yes, on ' + enc.device if enc.ok else 'NO (torch/transformers missing)'}"
+           f"{' (could not run: ' + ', '.join(enc.failed) + ')' if enc.failed else ''}",
+           f"Qwen2.5-7B {'yes, ' + ('Hugging Face on ' + llm.device if llm.backend == 'hf' else 'Ollama 4-bit') if llm.backend else 'NO'}"]
+    print(f"\n ran now: {' | '.join(ran)}")
     print(f" runtime {time.time() - start:.0f}s")
 
 

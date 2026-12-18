@@ -1,0 +1,4 @@
+dataset,source,train,dev,test,pct_paraphrase_test
+mrpc,news,3301,367,408,68.4
+qqp,quora,36000,4000,5000,36.7
+paws,wikipedia,49259,7983,8000,44.2

@@ -1,0 +1,91 @@
+dataset,test_row,sentence1,sentence2,label,full_run_tfidf,full_run_bert,full_run_deberta,full_run_qwen_hf,full_run_qwen_ollama
+mrpc,8,"The top rate will go to 4.45 percent for all residents with taxable incomes above $ 500,000 .","For residents with incomes above $ 500,000 , the income-tax rate will increase to 4.45 percent .",1,1,1,1,1,1
+mrpc,20,"Friday , Stanford ( 47-15 ) blanked the Gamecocks 8-0 .",Stanford ( 46-15 ) has a team full of such players this season .,0,0,0,0,0,0
+mrpc,34,He made a point of saying during Tuesdays debate that the Confederate flag was a racist symbol .,Though Dean made a point of saying during the debate that the Confederate flag is a racist symbol .,1,1,1,1,1,1
+mrpc,40,SARS has killed about 800 people and affected more than 8400 since being detected in China in November .,"SARS has killed about 800 people and sickened more than 8,400 worldwide , mostly in Asia .",0,1,0,0,1,1
+mrpc,42,""" Jeremy 's a good guy , "" Barber said , adding : "" Jeremy is living the dream life of the New York athlete .","He also said Shockey is "" living the dream life of a New York athlete .",0,0,0,0,0,0
+mrpc,58,""" This decision is clearly incorrect , "" FTC Chairman Timothy Muris said in a written statement .","The decision is "" clearly incorrect , "" FTC Chairman Tim Muris said .",1,1,1,1,1,1
+mrpc,80,"On Saturday , a 149mph serve against Agassi equalled Rusedski 's world record .","On Saturday , Roddick equalled the world record with a 149 m.p.h. serve in beating Andre Agassi .",0,0,0,1,1,1
+mrpc,107,"One , Capt. Doug McDonald , remained hospitalized in critical condition on Thursday .","Her 20-year-old sister , Allyson , was severely burned and remained hospitalized in critical condition .",0,0,0,0,0,0
+mrpc,132,"Worldwide , more than 50 million people have seen "" Les Miz , "" with gross receipts of $ 1.8 billion .","Worldwide , Les Misérables has been seen by over 50 million people , with a total gross of over $ 2 billion .",1,1,1,1,0,0
+mrpc,133,"In fiction : Edward P. Jones ( "" The Known World "" ) and Scott Spencer ( "" A Ship Made of Paper "" ) .","The fifth nominee for fiction is Scott Spencer , for A Ship Made of Paper .",0,0,0,0,0,0
+mrpc,147,He added : ``I 've never heard of more reprehensiblebehaviour by a doctor .,The Harrisons ’ lawyer Paul LiCalsi said : “ I ’ ve never heard of more reprehensible behaviour by a doctor .,1,1,0,1,0,0
+mrpc,165,"They were being held Sunday in the Camden County Jail on $ 100,000 bail .","They remained in Camden County Jail on Sunday on $ 100,000 bail .",1,1,1,1,1,1
+mrpc,167,"Christina 's aunt , Shelley Riling , said the defense 's claims were preposterous .","Christina 's aunt , Shelley Riling , said she will address the court .",0,1,0,0,0,0
+mrpc,170,"GE stock closed at $ 30.65 a share , down about 42 cents , on the New York Stock Exchange .",GE 's shares closed at $ 30.65 on Friday on the New York Stock Exchange .,0,1,1,0,1,1
+mrpc,180,"The chain operates more than 3,400 stores , and has annual revenue of about $ 15.8 billion .","The chain , which has been under new management since late 1999 , has more than 3,400 stores and $ 15.8 billion in annual revenue .",0,0,1,0,1,1
+mrpc,209,""" I had one bad stretch of holes that put me out of contention to win , "" Woods said .",""" I had one bad stretch of holes that put me out of contention , "" Woods said , referring to his 42 on the front nine Saturday .",0,1,1,0,1,1
+mrpc,223,Twenty percent of Latino students and 23 percent of black students performed at proficient or higher .,"In math , 16 percent of elementary and middle school students and 9.6 percent of high school students must be proficient .",0,0,0,0,0,0
+mrpc,225,The men were remanded in custody and are due to appear again before court on July 8 .,They were remanded in custody and will appear in court again on July 8 .,1,1,1,1,1,1
+mrpc,232,"Leon Williams ' body was found inside his third-floor apartment at 196 Bay St. , in Tompkinsville .","The dead man , Leon Williams , was found in his third-floor apartment .",1,0,0,1,1,1
+mrpc,239,Iran has until the end of the month to satisfy the agency it has no plans for nuclear weapons .,The Iranians have until the end of the month to answer all the agency 's questions about their past nuclear activities .,0,1,1,0,0,0
+mrpc,263,"In the clash with police , Lt. Mothana Ali said about 1,000 demonstrators had gone to the station demanding jobs .","In Baghdad , police Lieut . Mothana Ali said about 1,000 demonstrators arrived at the station demanding jobs .",1,1,1,1,1,1
+mrpc,269,Quattrone lawyer John W. Keker said his client is innocent .,"In a statement Monday , his lawyer John Keker said ``Frank Quattrone is innocent .",1,1,1,1,1,1
+mrpc,277,BP shares slipped 0.8 percent to 433.50 pence ( $ 6.85 ) each in afternoon trading on the London Stock Exchange .,BP shares slipped 48 cents to $ 41.72 Friday in trading on the New York Stock Exchange .,1,1,1,0,0,0
+mrpc,287,The 12-nation currency has risen by 33 percent against the dollar over the past 15 months .,The euro is up 9 percent against the dollar in the past six weeks .,1,0,0,0,0,0
+mrpc,291,Freddie also said Leland C. Brendsel will retire as chairman and chief executive and resign from the board .,"He replaces Leland Brendsel , 61 , who retired as chairman and chief executive .",0,1,0,0,0,0
+mrpc,293,"In that position , Elias will report to Joe Tucci , president and CEO of EMC .","As executive vice president of new ventures , Elias will report to Joe Tucci , EMC 's president and chief executive .",1,1,1,1,1,1
+mrpc,342,It does not affect the current Windows Media Player 9.0 Series .,Windows Media Player has had security problems before .,0,0,0,0,0,0
+mrpc,361,"My decision today is not based on any one event . ""","Governor Rowland said his decision was "" not based on any one event . """,1,1,1,1,1,1
+mrpc,391,"But software license revenues , a measure financial analysts watch closely , decreased 21 percent to $ 107.6 million .","License sales , a key measure of demand , fell 21 percent to $ 107.6 million .",1,1,1,1,1,1
+mrpc,406,"The S & P / TSX composite rose 87.74 points on the week , while the TSX Venture Exchange composite gained 44.49 points .","On the week , the Dow Jones industrial average rose 11.56 points , while the Nasdaq Stock Market gained 39.42 points .",0,0,0,0,0,0
+qqp,30,What is the best beach in Goa?,Which are the best beaches in Goa?,1,1,1,1,0,0
+qqp,208,Do I need to take the IELT for candana Entry Express if I finished college from the USA?,My life is all messed up. What should I do? (See details),0,0,0,0,0,0
+qqp,429,What are some good books on Quantum Field Theory for advanced undergraduates?,What books on Quantum Field theory are suitable for advanced undergraduates?,1,1,1,1,1,1
+qqp,607,How do l study efficiently?,How should I study,1,1,1,1,1,1
+qqp,718,What is the best way to reduce weight?,How do i lose weight?,1,1,1,1,1,1
+qqp,931,"Problems and solutions to the concern of the digital world? (Local, national and international perspective)",Why is the size of chromium greater than vanadium?,0,0,0,0,0,0
+qqp,1085,How do I connect my bluetooth headphones with my laptop?,How do you connect Bluetooth headphones to PS4?,0,0,0,0,0,0
+qqp,1380,Is it possible to time travel to past?,Is time travel possible? If yes? How?,1,1,1,1,0,1
+qqp,1429,What is Godel's incompleteness theorem in simple terms?,How do you explain Gödels Incompleteness Theorem to a lay-person?,1,0,1,1,1,1
+qqp,1837,What would you think of a Presidential Pardon by President Obama of Hillary Clinton?,What would be the fallout from Pres. Obama's pardon of Hillary Clinton?,1,1,1,1,1,0
+qqp,1872,What is Melania Trump's IQ?,Will Melania Trump make a great First Lady?,0,0,0,0,0,0
+qqp,2182,How does YouTube decide which ads play before my video?,What determines which type of ad I see before a YouTube video?,1,0,1,1,1,1
+qqp,2326,Can we time travel anyhow?,Is it possible to time travel to past?,1,1,1,1,0,0
+qqp,2415,What is the VHDL code to rotate two servo motors using an Altera DE0?,What is the VHDL code to rotate a servo motor in Altera DE0?,1,0,1,0,0,0
+qqp,2698,How do you love when you've been hurt so many times?,How many times do you allow people to hurt you?,0,0,0,0,0,0
+qqp,2906,How true is the story in Mockingbird by Eminem?,Are the lady and children in the Mockingbird video really Eminem's ex-wife and children?,0,0,0,0,0,0
+qqp,2963,Is pretending a question wasn't asked a logical fallacy?,Is ignoring the question a logical fallacy?,0,0,0,0,1,1
+qqp,3054,What turns people off about Quora?,What is something you hate about Quora?,1,0,0,1,0,0
+qqp,3195,What are some of the best one liner quotes?,What are some one line badass quotes?,1,0,0,0,1,1
+qqp,3357,What are some beginner tips for someone learning how to play the guitar? I know nothing.,What are some ways to learn how to play guitar?,1,1,1,1,0,0
+qqp,3475,What is best opinion sharing app?,Which is best opinions sharing app?,1,1,1,1,1,1
+qqp,3607,What type of government does Turkey have? How does it compare to the one in Jordan?,What type of government does Turkey have? How does it compare to those in other countries?,0,0,0,0,1,1
+qqp,3642,Which is better modern education system or ancient education system?,Which has a better education system: Hong Kong or Singapore?,0,0,0,0,0,0
+qqp,3740,"""What are the pros and cons between 1 large monitor (30"""") vs 2 big monitors (24"""")?""","""Computer Peripherals: Who are the best people to speak to about buying 200 30"""" monitors?""",0,0,0,0,0,0
+qqp,4284,"What is a secret which you would not tell anybody in real life, but would on Quora using anonymity?",How do I get started using Quora?,0,0,0,0,0,0
+qqp,4339,Can you prove that we do not live in a simulation?,Are we living in a simulation?,0,0,0,0,0,0
+qqp,4369,Can job make you rich?,Can your job make you rich?,0,0,1,1,1,1
+qqp,4538,"What comes to your mind when you hear the word, infinity?",What comes to your mind when you hear the word feedback,0,1,0,0,0,0
+qqp,4594,"If Harry Potter were to be made today, without the restriction of only British actors, who should play the major characters?","If Harry Potter were to be made today, who should play the major characters ?",1,0,1,1,0,1
+qqp,4777,What is Sandbox in Windows app? Is this for security checker?,What is a sandbox in Sinon.JS?,0,0,0,0,0,0
+paws,408,"He had two children with his wife Hallie Olivere : one daughter , Natalie , and a son , Hunter .","With his wife Natalie he had two children : one daughter , Hallie Olivere , and a son , Hunter .",0,1,0,0,0,0
+paws,1474,"Radical wing , led by Skála , attacked a moderate wing , represented by Jiří Dolejš .",Radical wing represented by Skála attacked moderate wing led by Jiří Dolejš .,0,1,0,0,1,1
+paws,1820,Evan keeps his meetings with Genevieve a secret .,Genevieve keeps his meetings secret with Evan .,0,1,0,0,0,0
+paws,1891,Vivek Ranadive brought together a group led by Kevin Johnson to hold the team in Sacramento .,Kevin Johnson brought together a group led by Vivek Ranadive to retain the team in Sacramento .,0,0,0,0,0,0
+paws,1946,"Larry was later seen on the phone with her adoptive father , Peyton .","Peyton is later seen on the phone with Larry , her adoptive father .",0,1,0,0,0,0
+paws,1947,"During the occupation of Latvia by Nazi Germany , DNB was subordinated to the German LETA news agency .","During the occupation of Latvia by Nazi - Germany , DNB was subordinated to the German news agency LETA .",1,1,1,1,1,1
+paws,2080,No farthings were produced during the second reign of Henry VI and Edward IV or during the short rule of Edward V .,"No farthings were produced during the brief reigns of Henry VI and Edward IV , or during the second reign of Edward V .",0,1,0,0,0,0
+paws,2429,The lower flanks consist mostly of andesitic and some basaltic lava .,The lower flanks consist of mostly basaltic and some andesitic lavas .,0,1,1,0,0,0
+paws,2596,"During the American Revolution , Girty initially served with American forces against Indian allies of the British .","During the American Revolution , Girty first served with American forces against the British Indian allies .",1,1,0,1,1,1
+paws,2830,"Leverett is located along the southern border of the Hampshire County , north of Franklin County .","Leverett is located along the southern border of Hampshire County , north of Franklin County .",1,1,1,1,1,1
+paws,2974,"Remy Belleau was greatly admired by poets in the twentieth century , such as Francis Ponge .",Remy Belleau was very much admired in the twentieth century by poets such as Francis Ponge .,1,0,1,1,1,1
+paws,3175,"Taupaki is a locality in the Auckland Region , which is a part of the Rodney District in New Zealand .","Taupaki is a place in the Rodney District , which is part of the Auckland region in New Zealand .",0,0,0,0,1,1
+paws,3180,"Inspiring and to this day a friend of Joan Milke Flores , was Nikki Hornsby .",Joan Milke Flores was inspiring and a friend of Nikki Hornsby to this day .,0,1,1,0,0,0
+paws,3214,"It has been awarded to civilian medical staff , Qantas crews , military personnel and embassy personnel .","It has been awarded to military personnel , Qantas crews , civilian medical personnel and embassy personnel .",1,1,0,1,1,1
+paws,3306,"It was registered to the MNCC , in 1988 , when the association was renamed under the Companies Act .","It was registered with the MNCC in 1988 , when the Association was renamed to the Companies Act .",1,1,1,1,0,0
+paws,3451,"Tomasz Kafarski ( born January 13 , 1975 in Kościerzyna ) is a Polish soccer manager and former footballer .","Tomasz Kafarski ( born January 13 , 1975 in Kościerzyna ) is a Polish football manager and former footballer .",1,1,1,1,1,1
+paws,4577,It is not known if seronegative myasthenia gravis will respond to standard therapies .,It is not known whether seronegative myasthenia will respond gravis to standard therapies .,1,1,1,0,0,0
+paws,4810,"Of these eighteen states , four of them have performed IN , MD , OH and PA `` G. villosa '' as endangered species .","Of these eighteen states four of them IN , PA , OH , and MD have listed `` G. villosa '' as an endangered species .",1,1,1,1,1,1
+paws,5104,"Rugi is a small town in Bagalkot , Karnataka , India , Mudhol district .","Rugi is a small village in Mudhol , in the Bagalkot district , Karnataka , India .",0,0,0,0,1,1
+paws,5233,"Born in Straja , in Austrian Bukovina , he attended high school in Suceava from 1897 to 1905 .","Born in Straja , in Austrian-ruled Bukovina , he attended high school in Suceava from 1897 to 1905 .",1,1,1,1,1,1
+paws,5506,"Modern humans settled India in multiple waves of early migrations , over tens of millennia .",Modern humans India settled in early waves of multiple migrations over tens of thousands of millennia .,0,0,0,0,1,1
+paws,5971,A basic version of the variable lyrics is :,A basic version of the variable lyrics :,1,1,1,1,1,1
+paws,6488,"She married Reinaldo Zamparelli in Bogotá , Colombia in 1954 and later in Lima , Peru .","She married Reinaldo Zamparelli in 1954 , living in Lima , Peru and later in Bogotá , Colombia .",0,1,0,0,0,0
+paws,6774,All of the fixed commemorations below are observed by the Coptic Orthodox Church on 8 Paoni .,All fixed commemorations below are observed on 8 Paoni by the Coptic Orthodox Church .,1,1,1,1,1,1
+paws,6862,"`` Shine '' , the band 's second album , was recorded between two general dates and was released in 2009 .","`` Shine '' , the band 's second album , was recorded between two general dates and released in 2009 .",1,0,1,1,1,1
+paws,6926,The mayor is Richard Clarke and the deputy mayor is Bruce Stebbins .,Mayor is Bruce Stebbins and the deputy mayor is Richard Clarke .,0,0,0,0,0,0
+paws,7581,"Panaon Island is a small island in the Philippines , in Southern Leyte province .","Leyte is a small island in the Philippines , in the province of Panaon Island .",0,1,0,0,0,0
+paws,7726,"According to the U.S. Census Bureau , the county is a total surface area of which there is a land and 2.1 % of water .","According to the U.S. Census Bureau , the county is a total area of , of which has land and ( 2.1 % ) is water .",1,1,1,1,1,1
+paws,7764,"Florian Mayer won 4 : 6 , 6 : 3 , 6 : 4 against Brendan Evans in the final .","Brendan Evans won 4 : 6 , 6 : 3 , 6 : 4 against Florian Mayer in the final .",0,0,0,0,0,0
+paws,7879,The facade is divided into three horizontal registers and two vertical levels .,The facade is divided into three horizontal registers and two vertical floors .,1,1,1,1,1,1
