@@ -1,0 +1,5 @@
+Task,Qwen was asked to,Pairs,Success = Phi-4 says,Phi-4: Qwen success,Reference (Phi-4),Hand check: success [95% CI],Phi-4 agrees with hand check
+A,"Paraphrase test sentences (MRPC, QQP, PAWS)","13,221",paraphrase,95.4%,–,94.1% [84%–98%] (n=51),90.2%
+B,Paraphrase label-1 sentences that have a human paraphrase,"5,574",paraphrase,96.0%,Human paraphrases: 68.0%,–,–
+C,Paraphrase new sentences it wrote itself,279,paraphrase,99.6%,–,92.2% [82%–97%] (n=51),92.2%
+D,Make a small edit that changes the meaning,"1,260",NOT a paraphrase,94.6%,Human paraphrases of same sentences: 64.0%,88.3% [78%–94%] (n=60),96.7%

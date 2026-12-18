@@ -1,0 +1,23 @@
+{
+ "task": "A v2: paraphrase sentence1 of every test row (fixed prompt + CJK token block)",
+ "model": "Qwen/Qwen2.5-7B-Instruct",
+ "dtype": "bfloat16",
+ "backend": "transformers 4.49.0",
+ "system_prompt": "You are a precise paraphrasing assistant. Rewrite the given sentence using different wording and sentence structure while preserving the exact meaning. Keep all names, numbers, places, dates and relations unchanged. Do not add or remove information. If the input is a question, the paraphrase must also be a question; do not answer it. Respond in English only. Output only the paraphrase, nothing else.",
+ "gen_config": {
+  "temperature": 0.7,
+  "top_p": 0.9,
+  "top_k": 40,
+  "max_new_tokens": 128
+ },
+ "seed": 42,
+ "batch_size": 128,
+ "suppressed_tokens": 30927,
+ "retry_policy": "up to 3 retries for CJK or question->statement",
+ "date": "2026-11-24T01:57:40",
+ "rows": {
+  "mrpc": 408,
+  "qqp": 5000,
+  "paws": 8000
+ }
+}

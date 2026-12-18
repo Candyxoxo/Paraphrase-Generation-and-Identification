@@ -1,0 +1,5 @@
+dataset,pairs,Qwen (zero-shot),Phi-4 (zero-shot)
+mrpc,408,0.998,0.99
+qqp,4838,0.973,0.93
+paws,7975,0.98,0.968
+all,13221,0.978,0.954

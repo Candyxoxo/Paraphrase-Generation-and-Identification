@@ -1,0 +1,15 @@
+{
+ "model": "microsoft/phi-4",
+ "revision": "2db69c1c3e91a05d2c64a3185acfbaf36f744e25",
+ "dtype": "bfloat16",
+ "transformers": "4.49.0",
+ "judge_system": "You are a paraphrase detector. Given two sentences, decide whether they express the same meaning. Answer 'paraphrase' only if all key facts and relations are preserved; otherwise 'not_paraphrase'. Respond only with valid JSON: {\"label\": \"paraphrase\"} or {\"label\": \"not_paraphrase\"}.",
+ "prefill": "{\"label\": \"",
+ "label_tokens": [
+  "par",
+  "not"
+ ],
+ "batch_size": 32,
+ "threshold": 0.5,
+ "date": "2026-12-07T12:16:41"
+}

@@ -1,0 +1,26 @@
+{
+ "version": "v3: sentence-type-aware prompt + CJK block + retries (both flip directions)",
+ "model": "Qwen/Qwen2.5-7B-Instruct",
+ "dtype": "bfloat16",
+ "transformers": "4.49.0",
+ "base_prompt": "You are a precise paraphrasing assistant. Rewrite the given text using different wording and sentence structure while preserving the exact meaning. Keep all names, numbers, places, dates and relations unchanged. Do not add or remove information. Respond in English only. Output only the paraphrase, nothing else.",
+ "type_rules": {
+  "question": " The input is a question: the paraphrase must also be a question. Do not answer it.",
+  "statement": " The input is a statement: the paraphrase must also be a statement, not a question."
+ },
+ "gen_config": {
+  "temperature": 0.7,
+  "top_p": 0.9,
+  "top_k": 40,
+  "max_new_tokens": 128
+ },
+ "seed": 42,
+ "batch_size": 128,
+ "max_retry": 3,
+ "date": "2026-11-24T17:34:19",
+ "question_rule": {
+  "mrpc, paws": "question only if the sentence ends with '?' (both are statement datasets)",
+  "qqp": "question if '?' appears anywhere after removing wrapping quotes, or it starts with a question word and does not end with '.'",
+  "output check": "wrapping quotes removed before checking for a final '?'"
+ }
+}

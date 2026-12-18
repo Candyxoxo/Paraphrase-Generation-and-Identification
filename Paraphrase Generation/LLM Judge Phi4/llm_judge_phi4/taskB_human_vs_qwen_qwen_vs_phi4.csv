@@ -1,0 +1,9 @@
+dataset,judge,pairs,accepts human,accepts Qwen,gap (Qwen - human),only human,only Qwen,McNemar p
+mrpc,Qwen (zero-shot),279,0.778,0.996,0.219,0,61,8.7e-19
+mrpc,Phi-4 (zero-shot),279,0.627,0.993,0.366,0,102,3.9e-31
+qqp,Qwen (zero-shot),1771,0.578,0.974,0.396,24,726,3.9e-181
+qqp,Phi-4 (zero-shot),1771,0.392,0.933,0.541,45,1003,1.8e-236
+paws,Qwen (zero-shot),3524,0.901,0.981,0.08,41,323,1.8e-55
+paws,Phi-4 (zero-shot),3524,0.829,0.971,0.142,61,562,1.8e-102
+all,Qwen (zero-shot),5574,0.792,0.979,0.187,65,1110,2.9e-246
+all,Phi-4 (zero-shot),5574,0.68,0.96,0.28,106,1667,0

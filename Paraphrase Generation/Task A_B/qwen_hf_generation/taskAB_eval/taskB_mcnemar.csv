@@ -1,0 +1,5 @@
+judge,accepts human,accepts Qwen,only human accepted,only Qwen accepted,McNemar p
+DeBERTa (in-domain),0.93,0.958,216,372,1.3e-10
+DeBERTa (QQP),0.928,0.991,40,393,5.5e-74
+DeBERTa debiased (QQP),0.908,0.99,42,499,2.6e-100
+Qwen (zero-shot),0.792,0.979,65,1110,2.9e-246
