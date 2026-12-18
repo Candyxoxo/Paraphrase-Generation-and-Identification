@@ -5,54 +5,47 @@ CS6120 Natural Language Processing, Northeastern University, Fall 2026. Labels: 
 
 ## Quick Start: Run the Demo
 
-`demo.py` is a standalone script that walks through both parts of the project on a normal laptop CPU. No GPU and no data download are needed.
-
-1. Clone the repository and create an environment (Python 3.10 or newer):
+`demo.py` runs the whole project live on a sample of the test sets: every prediction and every generated sentence is produced when you run it. From the repository root:
 
 ```bash
-git clone https://github.com/Candyxoxo/Paraphrase-Generation-and-Identification
-cd Paraphrase-Generation-and-Identification
-python -m venv .venv
-source .venv/bin/activate     # macOS / Linux
-.venv\Scripts\activate        # Windows
-```
-
-2. Install the packages and run the demo:
-
-```bash
-pip install -r requirements.txt
 python demo.py
 ```
 
-**What the demo shows.**
-- **Step 1, Identification:** the dataset splits; one test pair per dataset with each model's decision (TF-IDF, BERT, DeBERTa, debiased DeBERTa, Qwen); and hand-written probe pairs (a paraphrase, then a negation, an entity swap, a changed number and so on).
-- **Step 2, Generation:** examples of Qwen's outputs for Tasks A–D, each with the judges' decisions (DeBERTa, debiased DeBERTa, Qwen, Phi-4).
-- **At the end:** the script recomputes the project's results from the saved per-pair predictions and checks that they match the saved result files.
+That is the only command (or open `demo.py` in VS Code and press Run). Any Python 3.9+ works:
 
-**What runs live.** If PyTorch and Transformers are installed, the fine-tuned encoders are downloaded from Hugging Face (about 2 GB on the first run) and run live. Otherwise the demo uses their saved predictions and says so; without them it finishes in about 20 seconds. Qwen and Phi-4 need a large GPU, so their outputs are always loaded from saved files.
+- **Packages:** demo.py first checks that this Python can load everything in `requirements.txt`. If it cannot (packages missing, or versions that clash), it creates a private environment in `~/.cs6120_paraphrase_demo` once, installs the requirements there, and reruns itself in it. Your own environment is not changed.
+- **Models:** all trained models are downloaded from Hugging Face on the first run and cached (see Trained Models below; about 4 GB for TF-IDF, BERT and DeBERTa).
+- **Qwen2.5-7B-Instruct** is picked automatically:
 
-**Options.**
+| Your machine | How Qwen runs | Time per run (after downloads) |
+|---|---|---|
+| GPU with 16 GB+ | Hugging Face `Qwen/Qwen2.5-7B-Instruct`, bf16 (~15 GB download) | about 1–2 minutes |
+| No GPU, [Ollama](https://ollama.com) installed | Ollama `qwen2.5:7b-instruct-q4_K_M` (4-bit, ~4.7 GB, pulled automatically) | about 10 minutes |
+| No GPU, no Ollama | demo.py pauses and offers Ollama; press Enter to continue without it. With 20 GB+ RAM Qwen runs on the CPU (slow); otherwise Qwen is skipped and the other models still run | 10–30 minutes |
+
+**What the demo shows**
+- **Step 1, Identification:** 4 random test pairs per dataset from `demo_data/`, with the decision of TF-IDF + LR, BERT-base and DeBERTa-v3 (each trained on that dataset) and zero-shot Qwen; then 7 hand-written probe pairs (a paraphrase, a negation, an entity swap, a changed number, ...) judged by the QQP-trained models, the debiased DeBERTa and Qwen. For each dataset it also reports how often the fresh decisions match our full test-set run.
+- **Step 2, Generation:** Qwen writes new text for Tasks A–D with the project prompts and filters (paraphrase a test sentence; compare with the human paraphrase; write and paraphrase a new sentence; make one meaning-changing edit), and DeBERTa, the debiased DeBERTa and Qwen judge each output.
+
+**Options**
 
 | Command | What it does |
 |---|---|
-| `python demo.py --cached` | Saved predictions only; no downloads |
+| `python demo.py --s1 "..." --s2 "..."` | Every model judges your own sentence pair |
+| `python demo.py --sentence "..."` | Qwen paraphrases your sentence and makes meaning-changing edits; the judges check them |
+| `python demo.py --n 8 --seed 7` | More (up to 30) or different test pairs per dataset |
 | `python demo.py --step identify` | Step 1 only (`--step generate` for Step 2 only) |
-| `python demo.py --n 3` | More examples per dataset and task |
+| `python demo.py --llm none` | Skip Qwen (`hf` or `ollama` to choose how it runs) |
 
-**Windows.** If `pip` fails with a long-path error, create the environment in a short folder such as `C:\nlpenv`:
-
-```powershell
-python -m venv C:\nlpenv
-C:\nlpenv\Scripts\python.exe -m pip install -r requirements.txt
-C:\nlpenv\Scripts\python.exe demo.py
-```
+`demo_data/test_sample.csv` holds 30 test pairs per dataset (15 paraphrases, 15 not), chosen at random with a fixed seed by `demo_data/make_demo_data.py`, so the full `Data/` folder is not needed to run the demo. If downloads fail with a disk-quota error, set `HF_HOME` to a folder with more space.
 
 ## Trained Models
 
-All fine-tuned encoders are public on Hugging Face. Each BERT repository has one subfolder per seed (`seed42`–`seed46`); the DeBERTa repositories hold a single model. The debiased model uses bias-aware reweighting on QQP.
+All trained models are public on Hugging Face. The baseline repository has one subfolder per dataset (`mrpc/`, `qqp/`, `paws/`, each with `model.joblib`, plus `features.py`). Each BERT repository has one subfolder per seed (`seed42`–`seed46`); the DeBERTa repositories hold a single model. The debiased model uses bias-aware reweighting on QQP.
 
 | Model | Data | Link |
 |---|---|---|
+| TF-IDF + LR | MRPC, QQP, PAWS | [Shadow895/baseline-model](https://huggingface.co/Shadow895/baseline-model) |
 | BERT-base | MRPC | [Shadow895/bert-base-paraphrase-mrpc](https://huggingface.co/Shadow895/bert-base-paraphrase-mrpc) |
 | | QQP | [Shadow895/bert-base-paraphrase-qqp](https://huggingface.co/Shadow895/bert-base-paraphrase-qqp) |
 | | PAWS | [Shadow895/bert-base-paraphrase-paws](https://huggingface.co/Shadow895/bert-base-paraphrase-paws) |
@@ -76,7 +69,7 @@ Each model folder holds its notebook, saved predictions and summary tables. Note
 
 | # | Location | Purpose |
 |---|---|---|
-| – | `demo.py`, `requirements.txt` | Demo and its packages |
+| – | `demo.py`, `requirements.txt`, `demo_data/` | Demo, its packages, and the test sample it runs on |
 | 1 | `EDA/paraphrase_EDA.ipynb` | Cleans the data; writes `Data/splits/` |
 | 2 | `Baseline model/paraphrase_baseline.ipynb` | TF-IDF + LR |
 | 3 | `Encoder Models/BERT base model/` | BERT, 15 runs |
