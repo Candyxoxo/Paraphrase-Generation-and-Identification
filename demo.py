@@ -104,7 +104,10 @@ def ensure_environment():
     problem = env_problem(sys.executable)
     if problem is None:
         return                                               # this Python is fine: run here
-    print(f"this Python cannot run all of the demo ({problem})\n  Python: {sys.executable}", flush=True)
+    # not an error: the demo just needs packages this Python lacks, so it runs in its own environment instead
+    print(f"setup: this Python is missing some packages the demo needs ({problem}).\n"
+          f"  This is normal, nothing to do: the demo uses its own environment instead (your Python is not changed).\n"
+          f"  Python found: {sys.executable}", flush=True)
     py = private_python()
     if not (py.exists() and env_problem(py) is None):
         if not build_private_env():
@@ -114,7 +117,7 @@ def ensure_environment():
         problem = env_problem(py)
         if problem is not None:
             print(f"  the private environment still cannot load everything ({problem}); continuing anyway", flush=True)
-    print(f"  running the demo with {py}\n", flush=True)
+    print(f"  running the demo with its own environment: {py}\n", flush=True)
     env = dict(os.environ, CS6120_DEMO_CHILD="1")
     sys.exit(subprocess.call([str(py), str(Path(__file__).resolve()), *sys.argv[1:]], env=env))
 
